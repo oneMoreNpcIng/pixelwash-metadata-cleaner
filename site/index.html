@@ -284,25 +284,27 @@ const PixelWashCore = (() => {
   function jpegSegments(b) {
     const segs = [];
     let off = 2; // skip SOI
-    while (off + 4 <= b.length) {
+    while (off + 2 <= b.length) {
       if (b[off] !== 0xff) break;
       let marker = b[off + 1];
       // skip padding FFs
       let p = off + 1;
       while (marker === 0xff && p + 1 < b.length) { p++; marker = b[p]; }
+      if (marker === 0xff || marker === 0x00) break;
       if (marker === 0xda) { // SOS: entropy data follows until EOI
-        segs.push({ marker, start: off, end: b.length, dataStart: off + 4, sos: true });
+        segs.push({ marker, start: off, end: b.length, dataStart: p + 3, sos: true });
         return segs;
       }
       if (marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
-        segs.push({ marker, start: off, end: off + 2, dataStart: off + 2 });
-        off += 2;
+        segs.push({ marker, start: off, end: p + 1, dataStart: p + 1 });
+        off = p + 1;
         continue;
       }
-      const len = u16be(b, off + 2);
-      if (len < 2 || off + 2 + len > b.length) break;
-      segs.push({ marker, start: off, end: off + 2 + len, dataStart: off + 4 });
-      off += 2 + len;
+      if (p + 3 > b.length) break;
+      const len = u16be(b, p + 1);
+      if (len < 2 || p + 1 + len > b.length) break;
+      segs.push({ marker, start: off, end: p + 1 + len, dataStart: p + 3 });
+      off = p + 1 + len;
     }
     return segs;
   }
@@ -332,6 +334,7 @@ const PixelWashCore = (() => {
   function cleanJpeg(b) {
     const removed = [];
     const parts = [b.subarray(0, 2)]; // SOI
+    let reachedSos = false;
     for (const seg of jpegSegments(b)) {
       const data = b.subarray(seg.dataStart, seg.end);
       let drop = null;
@@ -343,8 +346,9 @@ const PixelWashCore = (() => {
       }
       if (drop) removed.push(drop);
       else parts.push(b.subarray(seg.start, seg.end));
-      if (seg.sos) break;
+      if (seg.sos) { reachedSos = true; break; }
     }
+    if (!reachedSos) return { bytes: null, removed: [], degraded: 'jpeg' };
     return { bytes: concat(parts), removed };
   }
 

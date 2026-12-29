@@ -114,6 +114,83 @@ check('clean restores original bytes exactly (lossless)', eq(jc.bytes, jpegOrig)
 check('removed list covers APP1/APP13/COM/APP11', jc.removed.length === 5, jc.removed.join(','));
 check('re-inspect after clean: zero findings', Core.inspect(jc.bytes).findings.length === 0);
 
+// JPEG with single 0xFF fill byte before metadata and non-metadata markers
+const jpegOrigSegs = Core._internals.jpegSegments(jpegOrig);
+const jpegFirstSeg = jpegOrigSegs[0];
+const jpegSinglePadExpected = Core.concat([
+  jpegOrig.subarray(0, 2),
+  new Uint8Array([0xff]),
+  jpegOrig.subarray(2),
+]);
+const jpegSinglePadDirty = Core.concat([
+  jpegOrig.subarray(0, 2),
+  new Uint8Array([0xff]),
+  jpegSegment(0xe1, Core.concat([ascii('Exif\0\0'), tiff])),
+  new Uint8Array([0xff]),
+  jpegSegment(0xfe, ascii('padded comment')),
+  new Uint8Array([0xff]),
+  jpegOrig.subarray(2),
+]);
+const jrSinglePad = Core.inspect(jpegSinglePadDirty);
+for (const code of ['exif', 'gps', 'software', 'author', 'comment']) {
+  check('single 0xFF padded JPEG inspect finds ' + code, codes(jrSinglePad).includes(code), codes(jrSinglePad).join(','));
+}
+const jcSinglePad = Core.clean(jpegSinglePadDirty);
+check('single 0xFF padded JPEG cleans losslessly (preserves kept fill byte, drops removed fill bytes)',
+  jcSinglePad.bytes !== null && eq(jcSinglePad.bytes, jpegSinglePadExpected),
+  (jcSinglePad.bytes ? jcSinglePad.bytes.length : 'null') + ' vs ' + jpegSinglePadExpected.length);
+check('single 0xFF padded JPEG re-inspect after clean: zero findings',
+  jcSinglePad.bytes !== null && Core.inspect(jcSinglePad.bytes).findings.length === 0);
+
+// JPEG with multiple consecutive 0xFF fill bytes before metadata, non-metadata, and standalone markers
+const jpegMultiPadExpected = Core.concat([
+  jpegOrig.subarray(0, 2),
+  new Uint8Array([0xff, 0xff, 0xff, 0x01]), // padded standalone TEM marker (0x01)
+  new Uint8Array([0xff, 0xff, 0xff]),       // multiple fill bytes before first kept segment
+  jpegOrig.subarray(jpegFirstSeg.start, jpegFirstSeg.end),
+  new Uint8Array([0xff, 0xff]),             // multiple fill bytes before remaining segments
+  jpegOrig.subarray(jpegFirstSeg.end),
+]);
+const jpegMultiPadDirty = Core.concat([
+  jpegOrig.subarray(0, 2),
+  new Uint8Array([0xff, 0xff, 0xff]),
+  jpegSegment(0xe1, Core.concat([ascii('Exif\0\0'), tiff])),
+  new Uint8Array([0xff, 0xff, 0xff, 0x01]),
+  new Uint8Array([0xff, 0xff, 0xff]),
+  jpegOrig.subarray(jpegFirstSeg.start, jpegFirstSeg.end),
+  new Uint8Array([0xff, 0xff]),
+  jpegSegment(0xe1, xmp),
+  new Uint8Array([0xff, 0xff]),
+  jpegOrig.subarray(jpegFirstSeg.end),
+]);
+const jrMultiPad = Core.inspect(jpegMultiPadDirty);
+for (const code of ['exif', 'gps', 'xmp', 'c2pa', 'software', 'author']) {
+  check('multi 0xFF padded JPEG inspect finds ' + code, codes(jrMultiPad).includes(code), codes(jrMultiPad).join(','));
+}
+const jcMultiPad = Core.clean(jpegMultiPadDirty);
+check('multi 0xFF padded JPEG cleans losslessly',
+  jcMultiPad.bytes !== null && eq(jcMultiPad.bytes, jpegMultiPadExpected),
+  (jcMultiPad.bytes ? jcMultiPad.bytes.length : 'null') + ' vs ' + jpegMultiPadExpected.length);
+check('multi 0xFF padded JPEG re-inspect after clean: zero findings',
+  jcMultiPad.bytes !== null && Core.inspect(jcMultiPad.bytes).findings.length === 0);
+
+// Malformed pre-SOS JPEGs must degrade explicitly instead of silently truncating
+const jpegMalformedPreSos = Core.concat([
+  jpegOrig.subarray(0, 2),
+  jpegSegment(0xfe, ascii('comment before corruption')),
+  new Uint8Array([0x00, 0x11, 0x22, 0x33]), // invalid non-0xFF byte before SOS
+]);
+const jcMalformed = Core.clean(jpegMalformedPreSos);
+check('malformed pre-SOS JPEG degrades explicitly without truncating',
+  jcMalformed.bytes === null && jcMalformed.degraded === 'jpeg' && jcMalformed.removed.length === 0,
+  JSON.stringify(jcMalformed));
+
+const jpegTrailingFF = new Uint8Array([0xff, 0xd8, 0xff, 0xff, 0xff]);
+const jcTrailingFF = Core.clean(jpegTrailingFF);
+check('truncated JPEG ending in 0xFF bytes stops safely and degrades explicitly',
+  Core._internals.jpegSegments(jpegTrailingFF).length === 0 &&
+  jcTrailingFF.bytes === null && jcTrailingFF.degraded === 'jpeg');
+
 /* ---------- PNG ---------- */
 console.log('PNG');
 const pngOrig = b64('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=='); // 1x1 red, CRCs verified
