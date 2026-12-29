@@ -3,11 +3,12 @@
 // code is exactly the shipped code. Samples are built by injecting
 // metadata into real 1x1 images; cleaning must restore the original
 // bytes exactly (lossless proof).
-import { readFileSync, writeFileSync, mkdtempSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdtempSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildAllFiles, DEFAULT_SITE_URL, PAGES, REPO_URL } from '../scripts/build-pages.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const html = readFileSync(join(root, 'site/index.html'), 'utf8');
@@ -685,6 +686,168 @@ check('cardHtml renders img.thumb when item.url is present',
   supportedCard);
 check('clearBtn guards URL.revokeObjectURL when item.url is null',
   /if\s*\(\s*i\.url\s*\)\s*URL\.revokeObjectURL\(\s*i\.url\s*\)/.test(html));
+
+/* ---------- Intent landing pages, SEO, sitemap, robots & generator sync ---------- */
+console.log('Landing pages & SEO');
+const expectedSlugs = [
+  'remove-exif',
+  'remove-gps-from-photo',
+  'remove-c2pa-metadata',
+  'remove-stable-diffusion-metadata',
+  'remove-comfyui-workflow',
+  'png-metadata-remover',
+  'webp-metadata-remover',
+];
+check('generator defines all 7 P0 intent routes',
+  PAGES.length === 7 && expectedSlugs.every((s) => PAGES.some((p) => p.slug === s)),
+  PAGES.map((p) => p.slug).join(','));
+
+// Shared I18N completeness across all 12 locales
+const enKeys = Object.keys(I18N.en);
+check('all 12 I18N locales define every key from en with non-empty strings',
+  expectedLocales.every((loc) => I18N[loc] && enKeys.every((k) => typeof I18N[loc][k] === 'string' && I18N[loc][k].trim().length > 0)),
+  expectedLocales.filter((loc) => !I18N[loc] || enKeys.some((k) => !I18N[loc][k])).join(','));
+
+// Homepage canonical, OpenGraph, WebApplication JSON-LD, and internal nav to all 7 routes
+check('homepage has canonical, OpenGraph, and WebApplication JSON-LD',
+  html.includes('<link rel="canonical" href="' + DEFAULT_SITE_URL + '/">') &&
+  html.includes('<meta property="og:title"') &&
+  html.includes('<meta property="og:description"') &&
+  html.includes('<meta property="og:url" content="' + DEFAULT_SITE_URL + '/">') &&
+  html.includes('"@type":"WebApplication"'));
+check('homepage internal nav links to all 7 intent routes',
+  expectedSlugs.every((slug) => html.includes('href="./' + slug + '/"')));
+
+// Run generator in memory and verify zero drift on disk
+const generatedFiles = buildAllFiles(html, DEFAULT_SITE_URL);
+check('generator produces 9 files (7 landing pages + sitemap.xml + robots.txt)', generatedFiles.size === 9, String(generatedFiles.size));
+
+const seenTitles = new Set();
+const seenDescs = new Set();
+const seenCanonicals = new Set();
+const seenH1s = new Set();
+
+const homepageTitle = (html.match(/<title>([^<]+)<\/title>/) || [])[1] || '';
+const homepageDesc = (html.match(/<meta name="description" content="([^"]+)">/) || [])[1] || '';
+seenTitles.add(homepageTitle);
+seenDescs.add(homepageDesc);
+seenCanonicals.add(DEFAULT_SITE_URL + '/');
+
+for (const [relPath, expectedContent] of generatedFiles.entries()) {
+  const absPath = join(root, relPath);
+  const exists = existsSync(absPath);
+  check(relPath + ' exists on disk', exists);
+  const actualContent = exists ? readFileSync(absPath, 'utf8') : '';
+  check(relPath + ' matches in-memory generator output (no drift)', actualContent === expectedContent);
+}
+
+for (const slug of expectedSlugs) {
+  const relPath = `site/${slug}/index.html`;
+  const pageHtml = readFileSync(join(root, relPath), 'utf8');
+
+  // Verbatim core engine parity
+  const pageCore = pageHtml.split('/* CORE START */')[1]?.split('/* CORE END */')[0];
+  check(slug + ' embeds verbatim PixelWashCore block', pageCore === coreCode);
+
+  // Unique title, description, canonical, H1, OpenGraph
+  const title = (pageHtml.match(/<title>([^<]+)<\/title>/) || [])[1] || '';
+  const desc = (pageHtml.match(/<meta name="description" content="([^"]+)">/) || [])[1] || '';
+  const canonical = (pageHtml.match(/<link rel="canonical" href="([^"]+)">/) || [])[1] || '';
+  const h1 = (pageHtml.match(/<h1 id="pageH1">([^<]+)<\/h1>/) || [])[1] || '';
+  const expectedCanonical = `${DEFAULT_SITE_URL}/${slug}/`;
+
+  check(slug + ' has unique title, description, canonical, and H1',
+    Boolean(title && desc && h1) &&
+    canonical === expectedCanonical &&
+    !seenTitles.has(title) &&
+    !seenDescs.has(desc) &&
+    !seenCanonicals.has(canonical) &&
+    !seenH1s.has(h1),
+    JSON.stringify({ title, canonical, h1 }));
+  seenTitles.add(title);
+  seenDescs.add(desc);
+  seenCanonicals.add(canonical);
+  seenH1s.add(h1);
+
+  check(slug + ' has OpenGraph and Twitter meta tags',
+    pageHtml.includes('<meta property="og:title"') &&
+    pageHtml.includes('<meta property="og:description"') &&
+    pageHtml.includes('<meta property="og:url" content="' + expectedCanonical + '">') &&
+    pageHtml.includes('<meta name="twitter:card" content="summary">'));
+
+  // JSON-LD WebApplication + FAQPage validation
+  const ldMatch = pageHtml.match(/<script type="application\/ld\+json">\s*([\s\S]*?)\s*<\/script>/);
+  let ldOk = false;
+  if (ldMatch) {
+    try {
+      const ld = JSON.parse(ldMatch[1]);
+      const graph = Array.isArray(ld['@graph']) ? ld['@graph'] : [];
+      const webApp = graph.find((n) => n['@type'] === 'WebApplication');
+      const faqPage = graph.find((n) => n['@type'] === 'FAQPage');
+      ldOk = Boolean(
+        webApp && webApp.url === expectedCanonical && webApp.codeRepository === REPO_URL &&
+        faqPage && Array.isArray(faqPage.mainEntity) && faqPage.mainEntity.length >= 3 &&
+        faqPage.mainEntity.every((q) => q['@type'] === 'Question' && q.name && q.acceptedAnswer?.text)
+      );
+    } catch (_) { ldOk = false; }
+  }
+  check(slug + ' has valid WebApplication + FAQPage JSON-LD', ldOk);
+
+  // FAQ section with lossless, privacy, and public repo proof link
+  check(slug + ' includes FAQ disclosures and public repo link',
+    pageHtml.includes('<section class="faq"') &&
+    (pageHtml.match(/<details[\s>]/g) || []).length >= 3 &&
+    pageHtml.includes('href="' + REPO_URL + '"'));
+
+  // Internal navigation links back to / and all 6 sibling routes
+  const siblings = expectedSlugs.filter((s) => s !== slug);
+  check(slug + ' links back to ../ and all 6 sibling intent routes',
+    pageHtml.includes('href="../"') &&
+    siblings.every((sib) => pageHtml.includes('href="../' + sib + '/"')));
+
+  // 12-language PAGE_I18N completeness without English fallback
+  const pageI18nMatch = pageHtml.match(/const PAGE_I18N = (\{[\s\S]*?\});/);
+  const pageI18n = pageI18nMatch ? JSON.parse(pageI18nMatch[1]) : null;
+  const enPage = pageI18n?.en;
+  const all12Valid = Boolean(pageI18n && enPage) && expectedLocales.every((loc) => {
+    const p = pageI18n[loc];
+    if (!p || !p.title || !p.h1 || !p.intro || !Array.isArray(p.faq) || p.faq.length !== enPage.faq.length) return false;
+    if (!p.faq.every((f) => f.q && f.a)) return false;
+    if (loc !== 'en') {
+      if (p.h1 === enPage.h1 || p.intro === enPage.intro) return false;
+      if (p.faq.some((f, i) => f.q === enPage.faq[i].q || f.a === enPage.faq[i].a)) return false;
+    }
+    return true;
+  });
+  check(slug + ' PAGE_I18N has complete 12-language translations without English fallback', all12Valid);
+
+  // Offline / zero external network requests check
+  check(slug + ' makes zero external script/stylesheet/network calls',
+    !/<script[^>]+src=/i.test(pageHtml) &&
+    !/<link[^>]+rel="stylesheet"/i.test(pageHtml) &&
+    !/\b(fetch|XMLHttpRequest|sendBeacon)\s*\(/i.test(pageHtml));
+}
+
+// Execute PixelWashCore extracted from a generated landing page to verify standalone lossless cleaning
+const sampleLandingHtml = readFileSync(join(root, 'site/remove-exif/index.html'), 'utf8');
+const sampleLandingCoreCode = sampleLandingHtml.split('/* CORE START */')[1].split('/* CORE END */')[0];
+const LandingCore = new Function(sampleLandingCoreCode + '; return PixelWashCore;')();
+check('generated landing page embedded engine cleans JPEG, PNG, WebP, and GIF losslessly',
+  eq(LandingCore.clean(jpegDirty).bytes, jpegOrig) &&
+  eq(LandingCore.clean(pngDirty).bytes, pngOrig) &&
+  eq(LandingCore.clean(webpPrefixedDirty).bytes, webpExpectedClean) &&
+  eq(LandingCore.clean(gifAnimDirty).bytes, gifAnimOrig));
+
+// Sitemap & robots.txt validation
+const sitemapXml = readFileSync(join(root, 'site/sitemap.xml'), 'utf8');
+const robotsTxt = readFileSync(join(root, 'site/robots.txt'), 'utf8');
+check('site/sitemap.xml lists homepage and all 7 landing routes',
+  sitemapXml.includes(`<loc>${DEFAULT_SITE_URL}/</loc>`) &&
+  expectedSlugs.every((slug) => sitemapXml.includes(`<loc>${DEFAULT_SITE_URL}/${slug}/</loc>`)));
+check('site/robots.txt allows crawling and references sitemap.xml',
+  robotsTxt.includes('User-agent: *') &&
+  robotsTxt.includes('Allow: /') &&
+  robotsTxt.includes(`Sitemap: ${DEFAULT_SITE_URL}/sitemap.xml`));
 
 console.log('\n' + passed + ' passed, ' + failed + ' failed');
 process.exit(failed ? 1 : 0);
