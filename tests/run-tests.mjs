@@ -175,6 +175,60 @@ check('VP8X EXIF/XMP flags cleared', (wc.bytes[wchunks[0].dataStart] & 0x0c) ===
 check('RIFF size field correct', new DataView(wc.bytes.buffer, wc.bytes.byteOffset).getUint32(4, true) === wc.bytes.length - 8);
 check('re-inspect after clean: zero findings', Core.inspect(wc.bytes).findings.length === 0);
 
+// WebP with Exif\0\0-prefixed EXIF + standalone odd-sized C2PA/JUMB chunks + ICCP/ALPH preservation
+const vp8xPrefixed = new Uint8Array(10);
+vp8xPrefixed[0] = 0x20 | 0x10 | 0x08 | 0x04; // ICCP + Alpha + EXIF + XMP
+const vp8xCleanExpected = new Uint8Array(10);
+vp8xCleanExpected[0] = 0x20 | 0x10; // ICCP + Alpha preserved
+const iccpChunk = webpChunk('ICCP', new Uint8Array([0x01, 0x02, 0x03, 0x04]));
+const alphChunk = webpChunk('ALPH', new Uint8Array([0x00, 0xff]));
+const vp8lChunk = webpChunk('VP8L', new Uint8Array([0x2f, 0x00, 0x00, 0x00, 0x00]));
+const buildWebp = (chunks) => {
+  const body = Core.concat(chunks);
+  const out = new Uint8Array(12 + body.length);
+  out.set(ascii('RIFF'), 0);
+  new DataView(out.buffer).setUint32(4, 4 + body.length, true);
+  out.set(ascii('WEBP'), 8);
+  out.set(body, 12);
+  return out;
+};
+const webpExpectedClean = buildWebp([
+  webpChunk('VP8X', vp8xCleanExpected),
+  iccpChunk,
+  alphChunk,
+  vp8lChunk,
+]);
+const webpPrefixedDirty = buildWebp([
+  webpChunk('VP8X', vp8xPrefixed),
+  iccpChunk,
+  alphChunk,
+  vp8lChunk,
+  webpChunk('EXIF', Core.concat([ascii('Exif\0\0'), tiff])),
+  webpChunk('C2PA', ascii('jumbc2pa-manifest')), // 17 bytes (odd)
+  webpChunk('JUMB', ascii('jumb-box-data')),     // 13 bytes (odd)
+]);
+const wr2 = Core.inspect(webpPrefixedDirty);
+for (const code of ['exif', 'gps', 'software', 'author', 'c2pa']) {
+  check('prefixed EXIF/C2PA WebP inspect finds ' + code, codes(wr2).includes(code), codes(wr2).join(','));
+}
+check('prefixed EXIF software value read', wr2.findings.some((f) => f.code === 'software' && f.detail.includes('SecretSoft')));
+check('prefixed EXIF author value read', wr2.findings.some((f) => f.code === 'author' && f.detail.includes('Jane Doe')));
+check('standalone C2PA chunk reported', wr2.findings.some((f) => f.code === 'c2pa' && f.detail.includes('C2PA') && f.detail.includes('17 bytes')));
+check('standalone JUMB chunk reported', wr2.findings.some((f) => f.code === 'c2pa' && f.detail.includes('JUMB') && f.detail.includes('13 bytes')));
+const wc2 = Core.clean(webpPrefixedDirty);
+const wchunks2 = Core._internals.webpChunks(wc2.bytes);
+check('EXIF/C2PA/JUMB chunks removed', !wchunks2.some((c) => c.type === 'EXIF' || c.type === 'C2PA' || c.type === 'JUMB'));
+check('removed list covers EXIF/C2PA/JUMB',
+  wc2.removed.includes('EXIF chunk') && wc2.removed.includes('C2PA chunk') && wc2.removed.includes('JUMB chunk'),
+  wc2.removed.join(','));
+check('VP8X EXIF/XMP flags cleared and ICCP/Alpha preserved',
+  (wc2.bytes[wchunks2[0].dataStart] & 0x0c) === 0 && (wc2.bytes[wchunks2[0].dataStart] & 0x30) === 0x30);
+check('RIFF size field correct after dropping odd-sized C2PA/JUMB',
+  new DataView(wc2.bytes.buffer, wc2.bytes.byteOffset).getUint32(4, true) === wc2.bytes.length - 8);
+check('clean preserves ICCP/ALPH/VP8L losslessly (exact bytes)', eq(wc2.bytes, webpExpectedClean),
+  wc2.bytes.length + ' vs ' + webpExpectedClean.length);
+check('re-inspect prefixed/C2PA WebP after clean: zero findings', Core.inspect(wc2.bytes).findings.length === 0);
+
 /* ---------- ZIP ---------- */
 console.log('ZIP');
 const zip = Core.makeZip([
