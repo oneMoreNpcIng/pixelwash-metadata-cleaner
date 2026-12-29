@@ -472,9 +472,54 @@ const PixelWashCore = (() => {
     return segs;
   }
 
+  function parseJpegXtApp11(data) {
+    if (data.length < 8 || data[0] !== 0x4a || data[1] !== 0x50) return null; // CI !== 'JP'
+    return { en: u16be(data, 2), z: u32be(data, 4), payload: data.subarray(8) };
+  }
+
+  function jpegJumbfInstances(b, segs) {
+    const tracked = new Set();
+    const groups = new Map();
+    for (const seg of segs) {
+      if (seg.sos || seg.trailing || seg.marker !== 0xeb) continue;
+      const xt = parseJpegXtApp11(b.subarray(seg.dataStart, seg.end));
+      if (!xt) continue;
+      if (containsAscii(xt.payload, 'c2pa') || containsAscii(xt.payload, 'jumb')) {
+        tracked.add(xt.en);
+      }
+      let list = groups.get(xt.en);
+      if (!list) { list = []; groups.set(xt.en, list); }
+      list.push(xt);
+    }
+    for (const [en, list] of groups) {
+      if (tracked.has(en)) continue;
+      list.sort((a, b) => a.z - b.z);
+      const head = new Uint8Array(8);
+      let pos = 0;
+      for (const pkt of list) {
+        if (pos >= 8) break;
+        const take = Math.min(8 - pos, pkt.payload.length);
+        head.set(pkt.payload.subarray(0, take), pos);
+        pos += take;
+      }
+      if (pos >= 8 && ascii(head, 4, 4).toLowerCase() === 'jumb') {
+        tracked.add(en);
+      }
+    }
+    return tracked;
+  }
+
+  function isJpegJumbfSegment(data, jumbfInstances) {
+    const xt = parseJpegXtApp11(data);
+    if (xt) return jumbfInstances.has(xt.en);
+    return containsAscii(data, 'c2pa') || containsAscii(data, 'jumb');
+  }
+
   function inspectJpeg(b) {
     const findings = [];
-    for (const seg of jpegSegments(b)) {
+    const segs = jpegSegments(b);
+    const jumbfInstances = jpegJumbfInstances(b, segs);
+    for (const seg of segs) {
       if (seg.sos) continue;
       if (seg.trailing) {
         findings.push({ code: 'trailing', detail: 'Trailing data after EOI (' + (seg.end - seg.start) + ' bytes)' });
@@ -490,7 +535,7 @@ const PixelWashCore = (() => {
       } else if (seg.marker === 0xfe) { // COM
         findings.push({ code: 'comment', detail: te.decode(data).slice(0, 160) });
       } else if (seg.marker === 0xeb) { // APP11 JUMBF — C2PA content credentials live here
-        if (containsAscii(data, 'c2pa') || containsAscii(data, 'jumb')) {
+        if (isJpegJumbfSegment(data, jumbfInstances)) {
           findings.push({ code: 'c2pa', detail: 'APP11 JUMBF box (' + data.length + ' bytes)' });
         }
       }
@@ -501,9 +546,11 @@ const PixelWashCore = (() => {
   function cleanJpeg(b) {
     const removed = [];
     const parts = [b.subarray(0, 2)]; // SOI
+    const segs = jpegSegments(b);
+    const jumbfInstances = jpegJumbfInstances(b, segs);
     let reachedSos = false;
     let reachedEoi = false;
-    for (const seg of jpegSegments(b)) {
+    for (const seg of segs) {
       if (seg.sos) {
         reachedSos = true;
         parts.push(b.subarray(seg.start, seg.end));
@@ -523,7 +570,7 @@ const PixelWashCore = (() => {
       if (seg.marker === 0xe1) drop = ascii(data, 0, 6) === 'Exif\0\0' ? 'APP1 EXIF' : 'APP1 XMP';
       else if (seg.marker === 0xed) drop = 'APP13 Photoshop/IPTC';
       else if (seg.marker === 0xfe) drop = 'COM comment';
-      else if (seg.marker === 0xeb && (containsAscii(data, 'c2pa') || containsAscii(data, 'jumb'))) drop = 'APP11 C2PA/JUMBF';
+      else if (seg.marker === 0xeb && isJpegJumbfSegment(data, jumbfInstances)) drop = 'APP11 C2PA/JUMBF';
       if (drop) removed.push(drop);
       else parts.push(b.subarray(seg.start, seg.end));
     }
