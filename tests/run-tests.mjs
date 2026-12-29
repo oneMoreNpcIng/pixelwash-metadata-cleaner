@@ -429,5 +429,74 @@ check('unknown bytes degraded', Core.clean(ascii('not an image at all')).bytes =
 check('already-clean PNG: no findings, bytes unchanged',
   Core.inspect(pngOrig).findings.length === 0 && eq(Core.clean(pngOrig).bytes, pngOrig));
 
+/* ---------- preview blob URL restrictions ---------- */
+console.log('Preview security');
+const fileInputMatch = html.match(/<input[^>]*id="fileInput"[^>]*>/);
+check('fileInput element found in site/index.html', Boolean(fileInputMatch));
+const acceptMatch = fileInputMatch && fileInputMatch[0].match(/accept="([^"]+)"/);
+const acceptVal = acceptMatch ? acceptMatch[1] : '';
+check('fileInput accept excludes wildcard image/* and svg',
+  acceptVal.length > 0 && !acceptVal.includes('image/*') && !acceptVal.toLowerCase().includes('svg'),
+  acceptVal);
+check('fileInput accept includes explicit raster allowlist',
+  ['image/jpeg', 'image/png', 'image/webp', 'image/gif'].every((m) => acceptVal.includes(m)),
+  acceptVal);
+
+const previewHelperMatch = html.match(/const PREVIEW_MIME_BY_FORMAT =[\s\S]*?function createPreviewUrl\(buf, report\) \{[\s\S]*?\n\}/);
+check('createPreviewUrl extracted from site/index.html', Boolean(previewHelperMatch));
+const createdBlobs = [];
+const mockURL = {
+  createObjectURL(blob) {
+    createdBlobs.push(blob);
+    return 'blob:https://example.test/' + createdBlobs.length;
+  },
+};
+const createPreviewUrl = new Function('URL', previewHelperMatch[0] + '; return createPreviewUrl;')(mockURL);
+
+const svgBytes = ascii('<svg xmlns="http://www.w3.org/2000/svg"><title>inert</title></svg>');
+const htmlBytes = ascii('<!doctype html><html><body>hi</body></html>');
+const avifBytes = Core.concat([new Uint8Array([0, 0, 0, 24]), ascii('ftypavif'), new Uint8Array(16)]);
+
+check('createPreviewUrl returns null for SVG without calling createObjectURL',
+  createPreviewUrl(svgBytes, Core.inspect(svgBytes)) === null && createdBlobs.length === 0);
+check('createPreviewUrl returns null for HTML without calling createObjectURL',
+  createPreviewUrl(htmlBytes, Core.inspect(htmlBytes)) === null && createdBlobs.length === 0);
+check('createPreviewUrl returns null for HEIC without calling createObjectURL',
+  createPreviewUrl(heic, Core.inspect(heic)) === null && createdBlobs.length === 0);
+check('createPreviewUrl returns null for AVIF without calling createObjectURL',
+  createPreviewUrl(avifBytes, Core.inspect(avifBytes)) === null && createdBlobs.length === 0);
+
+const jpegUrl = createPreviewUrl(jpegOrig, Core.inspect(jpegOrig));
+const pngUrl = createPreviewUrl(pngOrig, Core.inspect(pngOrig));
+const webpUrl = createPreviewUrl(webpExpectedClean, Core.inspect(webpExpectedClean));
+const gifUrl = createPreviewUrl(gif, Core.inspect(gif));
+check('createPreviewUrl creates typed raster blobs for verified jpeg/png/webp/gif',
+  Boolean(jpegUrl && pngUrl && webpUrl && gifUrl) &&
+  createdBlobs.length === 4 &&
+  createdBlobs[0].type === 'image/jpeg' &&
+  createdBlobs[1].type === 'image/png' &&
+  createdBlobs[2].type === 'image/webp' &&
+  createdBlobs[3].type === 'image/gif',
+  createdBlobs.map((b) => b.type).join(','));
+
+const escMatch = html.match(/function esc\(s\) \{[\s\S]*?\n\}/);
+const fmtSizeMatch = html.match(/function fmtSize\(n\) \{[\s\S]*?\n\}/);
+const statusHtmlMatch = html.match(/function statusHtml\(item\) \{[\s\S]*?\n\}/);
+const cardFnMatch = html.match(/function cardHtml\(item\) \{[\s\S]*?\n\}/);
+check('cardHtml extracted from site/index.html', Boolean(escMatch && fmtSizeMatch && statusHtmlMatch && cardFnMatch));
+const cardHtml = new Function('t', [escMatch[0], fmtSizeMatch[0], statusHtmlMatch[0], cardFnMatch[0], 'return cardHtml;'].join('\n'))((k) => k);
+const unsupportedCard = cardHtml({ id: 1, name: 'inert.svg', url: null, report: Core.inspect(svgBytes), cleaned: null });
+check('cardHtml renders static placeholder and no blob URL when item.url is null',
+  unsupportedCard.includes('<div class="thumb" aria-hidden="true"></div>') &&
+  !unsupportedCard.includes('<img class="thumb"') &&
+  !unsupportedCard.includes('blob:'),
+  unsupportedCard);
+const supportedCard = cardHtml({ id: 2, name: 'photo.png', url: pngUrl, report: Core.inspect(pngOrig), cleaned: null });
+check('cardHtml renders img.thumb when item.url is present',
+  supportedCard.includes('<img class="thumb" alt="" src="' + pngUrl + '">'),
+  supportedCard);
+check('clearBtn guards URL.revokeObjectURL when item.url is null',
+  /if\s*\(\s*i\.url\s*\)\s*URL\.revokeObjectURL\(\s*i\.url\s*\)/.test(html));
+
 console.log('\n' + passed + ' passed, ' + failed + ' failed');
 process.exit(failed ? 1 : 0);
