@@ -8,6 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { deflateSync } from 'node:zlib';
 import { buildAllFiles, DEFAULT_SITE_URL, PAGES, REPO_URL } from '../scripts/build-pages.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -103,7 +104,7 @@ const jpegDirty = Core.concat([
   jpegSegment(0xeb, ascii('\0\0\0\x10jumbc2pa-manifest-store')),
   jpegOrig.subarray(2),
 ]);
-const jr = Core.inspect(jpegDirty);
+const jr = await Core.inspect(jpegDirty);
 for (const code of ['exif', 'gps', 'software', 'author', 'xmp', 'c2pa', 'photoshop', 'comment']) {
   check('inspect finds ' + code, codes(jr).includes(code), codes(jr).join(','));
 }
@@ -113,7 +114,7 @@ const jc = Core.clean(jpegDirty);
 check('clean restores original bytes exactly (lossless)', eq(jc.bytes, jpegOrig),
   jc.bytes.length + ' vs ' + jpegOrig.length);
 check('removed list covers APP1/APP13/COM/APP11', jc.removed.length === 5, jc.removed.join(','));
-check('re-inspect after clean: zero findings', Core.inspect(jc.bytes).findings.length === 0);
+check('re-inspect after clean: zero findings', (await Core.inspect(jc.bytes)).findings.length === 0);
 
 // JPEG with single 0xFF fill byte before metadata and non-metadata markers
 const jpegOrigSegs = Core._internals.jpegSegments(jpegOrig);
@@ -132,7 +133,7 @@ const jpegSinglePadDirty = Core.concat([
   new Uint8Array([0xff]),
   jpegOrig.subarray(2),
 ]);
-const jrSinglePad = Core.inspect(jpegSinglePadDirty);
+const jrSinglePad = await Core.inspect(jpegSinglePadDirty);
 for (const code of ['exif', 'gps', 'software', 'author', 'comment']) {
   check('single 0xFF padded JPEG inspect finds ' + code, codes(jrSinglePad).includes(code), codes(jrSinglePad).join(','));
 }
@@ -141,7 +142,7 @@ check('single 0xFF padded JPEG cleans losslessly (preserves kept fill byte, drop
   jcSinglePad.bytes !== null && eq(jcSinglePad.bytes, jpegSinglePadExpected),
   (jcSinglePad.bytes ? jcSinglePad.bytes.length : 'null') + ' vs ' + jpegSinglePadExpected.length);
 check('single 0xFF padded JPEG re-inspect after clean: zero findings',
-  jcSinglePad.bytes !== null && Core.inspect(jcSinglePad.bytes).findings.length === 0);
+  jcSinglePad.bytes !== null && (await Core.inspect(jcSinglePad.bytes)).findings.length === 0);
 
 // JPEG with multiple consecutive 0xFF fill bytes before metadata, non-metadata, and standalone markers
 const jpegMultiPadExpected = Core.concat([
@@ -164,7 +165,7 @@ const jpegMultiPadDirty = Core.concat([
   new Uint8Array([0xff, 0xff]),
   jpegOrig.subarray(jpegFirstSeg.end),
 ]);
-const jrMultiPad = Core.inspect(jpegMultiPadDirty);
+const jrMultiPad = await Core.inspect(jpegMultiPadDirty);
 for (const code of ['exif', 'gps', 'xmp', 'c2pa', 'software', 'author']) {
   check('multi 0xFF padded JPEG inspect finds ' + code, codes(jrMultiPad).includes(code), codes(jrMultiPad).join(','));
 }
@@ -173,7 +174,7 @@ check('multi 0xFF padded JPEG cleans losslessly',
   jcMultiPad.bytes !== null && eq(jcMultiPad.bytes, jpegMultiPadExpected),
   (jcMultiPad.bytes ? jcMultiPad.bytes.length : 'null') + ' vs ' + jpegMultiPadExpected.length);
 check('multi 0xFF padded JPEG re-inspect after clean: zero findings',
-  jcMultiPad.bytes !== null && Core.inspect(jcMultiPad.bytes).findings.length === 0);
+  jcMultiPad.bytes !== null && (await Core.inspect(jcMultiPad.bytes)).findings.length === 0);
 
 // Malformed pre-SOS JPEGs must degrade explicitly instead of silently truncating
 const jpegMalformedPreSos = Core.concat([
@@ -209,7 +210,7 @@ const pngDirty = Core.concat([
   pngChunk('tIME', new Uint8Array([0x07, 0xe8, 1, 1, 0, 0, 0])),
   pngOrig.subarray(ihdrEnd),
 ]);
-const pr = Core.inspect(pngDirty);
+const pr = await Core.inspect(pngDirty);
 for (const code of ['sd', 'comfyui', 'author', 'exif', 'gps', 'c2pa', 'text']) {
   check('inspect finds ' + code, codes(pr).includes(code), codes(pr).join(','));
 }
@@ -218,7 +219,7 @@ check('ComfyUI workflow excerpt shown', pr.findings.some((f) => f.code === 'comf
 const pc = Core.clean(pngDirty);
 check('clean restores original bytes exactly (lossless)', eq(pc.bytes, pngOrig),
   pc.bytes.length + ' vs ' + pngOrig.length);
-check('re-inspect after clean: zero findings', Core.inspect(pc.bytes).findings.length === 0);
+check('re-inspect after clean: zero findings', (await Core.inspect(pc.bytes)).findings.length === 0);
 // every kept chunk CRC still valid
 let crcOk = true;
 for (const ch of Core._internals.pngChunks(pc.bytes)) {
@@ -226,6 +227,74 @@ for (const ch of Core._internals.pngChunks(pc.bytes)) {
   if (stored !== Core.crc32(pc.bytes.subarray(ch.start + 4, ch.dataEnd))) crcOk = false;
 }
 check('all chunk CRCs valid after clean', crcOk);
+
+// PNG with compressed zTXt SD prompt, compressed iTXt ComfyUI workflow, XMP iTXt, and kept iCCP profile
+const sdPromptStr = 'cinematic portrait, 8k\nSteps: 30, Sampler: DPM++ 2M, CFG scale: 6.5';
+const comfyPromptStr = JSON.stringify({ 7: { class_type: 'CLIPTextEncode', inputs: { text: 'secret comfy prompt' } } });
+const pngXmpStr = '<x:xmpmeta><rdf:RDF><rdf:Description xmp:CreatorTool="Photoshop 25.0" xmlns:c2pa="http://c2pa.org/"><dc:creator><rdf:Seq><rdf:li>Alice Smith</rdf:li></rdf:Seq></dc:creator></rdf:Description></rdf:RDF></x:xmpmeta>';
+const iccpPayload = Core.concat([ascii('Display P3\0'), new Uint8Array([0]), new Uint8Array(deflateSync(Buffer.from('fake-icc-profile-data')))]);
+const pngWithIccpOrig = Core.concat([
+  pngOrig.subarray(0, ihdrEnd),
+  pngChunk('iCCP', iccpPayload),
+  pngOrig.subarray(ihdrEnd),
+]);
+const pngAdvancedDirty = Core.concat([
+  pngOrig.subarray(0, ihdrEnd),
+  pngChunk('iCCP', iccpPayload),
+  pngChunk('zTXt', Core.concat([ascii('parameters\0'), new Uint8Array([0]), new Uint8Array(deflateSync(Buffer.from(sdPromptStr)))])),
+  pngChunk('iTXt', Core.concat([ascii('prompt\0'), new Uint8Array([1, 0]), ascii('\0\0'), new Uint8Array(deflateSync(Buffer.from(comfyPromptStr)))])),
+  pngChunk('iTXt', Core.concat([ascii('XML:com.adobe.xmp\0'), new Uint8Array([0, 0]), ascii('\0\0'), ascii(pngXmpStr)])),
+  pngOrig.subarray(ihdrEnd),
+]);
+const prAdv = await Core.inspect(pngAdvancedDirty);
+check('compressed zTXt SD prompt decoded and classified as sd',
+  prAdv.findings.some((f) => f.code === 'sd' && f.detail.includes('Steps: 30')),
+  JSON.stringify(prAdv.findings));
+check('compressed iTXt ComfyUI prompt decoded and classified as comfyui',
+  prAdv.findings.some((f) => f.code === 'comfyui' && f.detail.includes('CLIPTextEncode')),
+  JSON.stringify(prAdv.findings));
+for (const code of ['xmp', 'software', 'author', 'c2pa']) {
+  check('PNG XML:com.adobe.xmp iTXt emits ' + code, codes(prAdv).includes(code), codes(prAdv).join(','));
+}
+check('PNG XMP CreatorTool and dc:creator extracted',
+  prAdv.findings.some((f) => f.code === 'software' && f.detail.includes('Photoshop 25.0')) &&
+  prAdv.findings.some((f) => f.code === 'author' && f.detail.includes('Alice Smith')));
+check('PNG iCCP reports profile name with kept: true',
+  prAdv.findings.some((f) => f.code === 'icc' && f.kept === true && f.detail.includes('Display P3')),
+  JSON.stringify(prAdv.findings));
+
+// Compressed iTXt XML:com.adobe.xmp also routes to xmpFindings
+const pngCompressedXmp = Core.concat([
+  pngOrig.subarray(0, ihdrEnd),
+  pngChunk('iTXt', Core.concat([ascii('XML:com.adobe.xmp\0'), new Uint8Array([1, 0]), ascii('\0\0'), new Uint8Array(deflateSync(Buffer.from(pngXmpStr)))])),
+  pngOrig.subarray(ihdrEnd),
+]);
+const prCompXmp = await Core.inspect(pngCompressedXmp);
+check('compressed PNG XML:com.adobe.xmp iTXt emits xmp, software, author, c2pa',
+  ['xmp', 'software', 'author', 'c2pa'].every((c) => codes(prCompXmp).includes(c)),
+  codes(prCompXmp).join(','));
+
+// PNG iCCP stays byte-for-byte intact after clean and recheck leaves only kept finding
+const pcAdv = Core.clean(pngAdvancedDirty);
+check('PNG clean keeps iCCP chunk byte-for-byte intact',
+  eq(pcAdv.bytes, pngWithIccpOrig),
+  pcAdv.bytes.length + ' vs ' + pngWithIccpOrig.length);
+const prAdvAfter = await Core.inspect(pcAdv.bytes);
+check('PNG re-inspect after clean leaves zero removable findings and retains kept iCCP',
+  prAdvAfter.findings.filter((f) => !f.kept).length === 0 &&
+  prAdvAfter.findings.some((f) => f.code === 'icc' && f.kept === true && f.detail.includes('Display P3')));
+
+// Decompression safety cap prevents memory exhaustion from crafted zlib bomb
+const zipBomb = new Uint8Array(deflateSync(Buffer.alloc(2 * 1024 * 1024, 0x41)));
+const pngZipBomb = Core.concat([
+  pngOrig.subarray(0, ihdrEnd),
+  pngChunk('zTXt', Core.concat([ascii('parameters\0'), new Uint8Array([0]), zipBomb])),
+  pngOrig.subarray(ihdrEnd),
+]);
+const prBomb = await Core.inspect(pngZipBomb);
+check('oversized zlib stream hits safety cap and falls back to compressed placeholder',
+  prBomb.findings.some((f) => f.code === 'sd' && f.detail.includes('(compressed text,')),
+  JSON.stringify(prBomb.findings));
 
 /* ---------- WebP (synthetic extended file) ---------- */
 console.log('WebP');
@@ -242,7 +311,7 @@ webpDirty.set(ascii('RIFF'), 0);
 new DataView(webpDirty.buffer).setUint32(4, 4 + webpBody.length, true);
 webpDirty.set(ascii('WEBP'), 8);
 webpDirty.set(webpBody, 12);
-const wr = Core.inspect(webpDirty);
+const wr = await Core.inspect(webpDirty);
 for (const code of ['exif', 'gps', 'xmp', 'c2pa', 'software']) {
   check('inspect finds ' + code, codes(wr).includes(code), codes(wr).join(','));
 }
@@ -251,7 +320,7 @@ const wchunks = Core._internals.webpChunks(wc.bytes);
 check('EXIF/XMP chunks removed', !wchunks.some((c) => c.type === 'EXIF' || c.type === 'XMP '));
 check('VP8X EXIF/XMP flags cleared', (wc.bytes[wchunks[0].dataStart] & 0x0c) === 0);
 check('RIFF size field correct', new DataView(wc.bytes.buffer, wc.bytes.byteOffset).getUint32(4, true) === wc.bytes.length - 8);
-check('re-inspect after clean: zero findings', Core.inspect(wc.bytes).findings.length === 0);
+check('re-inspect after clean: zero findings', (await Core.inspect(wc.bytes)).findings.length === 0);
 
 // WebP with Exif\0\0-prefixed EXIF + standalone odd-sized C2PA/JUMB chunks + ICCP/ALPH preservation
 const vp8xPrefixed = new Uint8Array(10);
@@ -285,7 +354,7 @@ const webpPrefixedDirty = buildWebp([
   webpChunk('C2PA', ascii('jumbc2pa-manifest')), // 17 bytes (odd)
   webpChunk('JUMB', ascii('jumb-box-data')),     // 13 bytes (odd)
 ]);
-const wr2 = Core.inspect(webpPrefixedDirty);
+const wr2 = await Core.inspect(webpPrefixedDirty);
 for (const code of ['exif', 'gps', 'software', 'author', 'c2pa']) {
   check('prefixed EXIF/C2PA WebP inspect finds ' + code, codes(wr2).includes(code), codes(wr2).join(','));
 }
@@ -305,7 +374,7 @@ check('RIFF size field correct after dropping odd-sized C2PA/JUMB',
   new DataView(wc2.bytes.buffer, wc2.bytes.byteOffset).getUint32(4, true) === wc2.bytes.length - 8);
 check('clean preserves ICCP/ALPH/VP8L losslessly (exact bytes)', eq(wc2.bytes, webpExpectedClean),
   wc2.bytes.length + ' vs ' + webpExpectedClean.length);
-check('re-inspect prefixed/C2PA WebP after clean: zero findings', Core.inspect(wc2.bytes).findings.length === 0);
+check('re-inspect prefixed/C2PA WebP after clean: zero findings', (await Core.inspect(wc2.bytes)).findings.length === 0);
 
 /* ---------- GIF ---------- */
 console.log('GIF');
@@ -397,7 +466,7 @@ check('_internals.gifBlocks parses valid animated GIF blocks',
   gifParsed.valid && gifParsed.version === 'GIF89a' && gifParsed.headerEnd === gifHeaderLsdGct.length && gifParsed.blocks.length === 11,
   JSON.stringify({ valid: gifParsed.valid, version: gifParsed.version, headerEnd: gifParsed.headerEnd, count: gifParsed.blocks.length }));
 
-const gr = Core.inspect(gifAnimDirty);
+const gr = await Core.inspect(gifAnimDirty);
 check('GIF inspect reports supported: true', gr.format === 'gif' && gr.supported === true);
 for (const code of ['comment', 'text', 'xmp', 'c2pa', 'software']) {
   check('GIF inspect finds ' + code, codes(gr).includes(code), codes(gr).join(','));
@@ -416,7 +485,7 @@ check('GIF removed list covers Comment, Plain-Text, and XMP DataXMP',
   gcAnim.removed.includes('Plain-Text extension') &&
   gcAnim.removed.includes('XMP DataXMP extension'),
   gcAnim.removed.join(','));
-check('GIF re-inspect after clean: zero findings', Core.inspect(gcAnim.bytes).findings.length === 0);
+check('GIF re-inspect after clean: zero findings', (await Core.inspect(gcAnim.bytes)).findings.length === 0);
 
 // Adobe magic-trailer XMP in GIF
 const gifMagicXmpDirty = Core.concat([
@@ -428,13 +497,13 @@ const gifMagicXmpDirty = Core.concat([
   gifTrailer,
 ]);
 const gifMagicExpected = Core.concat([gifHeaderLsdGct, gifNetscape, gifGce1, gifFrame1, gifTrailer]);
-const grMagic = Core.inspect(gifMagicXmpDirty);
+const grMagic = await Core.inspect(gifMagicXmpDirty);
 check('GIF Adobe magic-trailer XMP inspect finds xmp, c2pa, software',
   ['xmp', 'c2pa', 'software'].every((c) => codes(grMagic).includes(c)),
   codes(grMagic).join(','));
 const gcMagic = Core.clean(gifMagicXmpDirty);
 check('GIF Adobe magic-trailer XMP cleans losslessly',
-  gcMagic.bytes !== null && eq(gcMagic.bytes, gifMagicExpected) && Core.inspect(gcMagic.bytes).findings.length === 0);
+  gcMagic.bytes !== null && eq(gcMagic.bytes, gifMagicExpected) && (await Core.inspect(gcMagic.bytes)).findings.length === 0);
 
 // Dirty GIF87a
 const gif87Orig = Core.concat([
@@ -448,15 +517,15 @@ const gif87Dirty = Core.concat([
   gifCommentExt('gif87a secret comment'),
   gifTrailer,
 ]);
-const gr87 = Core.inspect(gif87Dirty);
+const gr87 = await Core.inspect(gif87Dirty);
 check('GIF87a inspect finds comment', gr87.supported && codes(gr87).includes('comment'));
 const gc87 = Core.clean(gif87Dirty);
 check('GIF87a clean restores original bytes exactly',
-  gc87.bytes !== null && eq(gc87.bytes, gif87Orig) && Core.inspect(gc87.bytes).findings.length === 0);
+  gc87.bytes !== null && eq(gc87.bytes, gif87Orig) && (await Core.inspect(gc87.bytes)).findings.length === 0);
 
 // Already-clean GIF identity
 check('already-clean GIF: zero findings, bytes identical',
-  Core.inspect(gifAnimOrig).findings.length === 0 &&
+  (await Core.inspect(gifAnimOrig)).findings.length === 0 &&
   Core.clean(gifAnimOrig).removed.length === 0 &&
   eq(Core.clean(gifAnimOrig).bytes, gifAnimOrig));
 
@@ -591,11 +660,11 @@ try {
   check('python zipfile security validation ran', false, String(e).slice(0, 200));
 }
 
-/* ---------- degradation paths ---------- */
-console.log('Degradation');
+/* ---------- degradation & read-only format coverage ---------- */
+console.log('Degradation & Read-only formats');
 const gif = ascii('GIF89a' + '\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff!\xf9\x04\0\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;');
 check('clean 1x1 GIF detected, supported, and unchanged on clean',
-  Core.inspect(gif).format === 'gif' && Core.inspect(gif).supported && eq(Core.clean(gif).bytes, gif));
+  (await Core.inspect(gif)).format === 'gif' && (await Core.inspect(gif)).supported && eq(Core.clean(gif).bytes, gif));
 const gifTruncated = gif.subarray(0, gif.length - 1);
 const gcTrunc = Core.clean(gifTruncated);
 check('truncated GIF clean degrades explicitly (no re-encode)', gcTrunc.bytes === null && gcTrunc.degraded === 'gif');
@@ -603,7 +672,139 @@ const heic = Core.concat([new Uint8Array([0, 0, 0, 24]), ascii('ftypheic'), new 
 check('HEIC detected + degraded', Core.clean(heic).degraded === 'heic');
 check('unknown bytes degraded', Core.clean(ascii('not an image at all')).bytes === null);
 check('already-clean PNG: no findings, bytes unchanged',
-  Core.inspect(pngOrig).findings.length === 0 && eq(Core.clean(pngOrig).bytes, pngOrig));
+  (await Core.inspect(pngOrig)).findings.length === 0 && eq(Core.clean(pngOrig).bytes, pngOrig));
+
+// Format detection for TIFF (II/MM), BMP, ftypheif, and mif1+avif/avis
+function isoBox(type, payload) {
+  const out = new Uint8Array(8 + payload.length);
+  new DataView(out.buffer).setUint32(0, out.length, false);
+  out.set(ascii(type), 4);
+  out.set(payload, 8);
+  return out;
+}
+function isoFtyp(major, compat = []) {
+  return isoBox('ftyp', Core.concat([ascii(major), new Uint8Array(4), ...compat.map(ascii)]));
+}
+const tiffBE = new Uint8Array([0x4d, 0x4d, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00]);
+const bmpV5Embedded = (() => {
+  const b = new Uint8Array(138 + 32);
+  const dv = new DataView(b.buffer);
+  b.set(ascii('BM'), 0);
+  dv.setUint32(2, b.length, true);
+  dv.setUint32(10, 138, true);
+  dv.setUint32(14, 124, true); // BITMAPV5HEADER
+  dv.setUint32(70, 0x4d424544, true); // PROFILE_EMBEDDED ('MBED')
+  dv.setUint32(126, 124, true); // profileData offset from DIB start (14)
+  dv.setUint32(130, 32, true);  // profileSize
+  return b;
+})();
+const bmpV5Linked = (() => {
+  const pathBytes = ascii('C:\\Users\\alice\\sRGB.icc\0');
+  const b = new Uint8Array(138 + pathBytes.length);
+  const dv = new DataView(b.buffer);
+  b.set(ascii('BM'), 0);
+  dv.setUint32(2, b.length, true);
+  dv.setUint32(10, 138, true);
+  dv.setUint32(14, 124, true); // BITMAPV5HEADER
+  dv.setUint32(70, 0x4c494e4b, true); // PROFILE_LINKED ('LINK')
+  dv.setUint32(126, 124, true);
+  dv.setUint32(130, pathBytes.length, true);
+  b.set(pathBytes, 138);
+  return b;
+})();
+const ftypHeif = isoFtyp('heif', ['mif1', 'heic']);
+const ftypMif1Avif = isoFtyp('mif1', ['miaf', 'avif']);
+const ftypMif1Avis = isoFtyp('mif1', ['miaf', 'avis']);
+const ftypMif1Heic = isoFtyp('mif1', ['miaf', 'heic']);
+
+check('detectFormat returns tiff for II TIFF', Core.detectFormat(tiff) === 'tiff');
+check('detectFormat returns tiff for MM TIFF', Core.detectFormat(tiffBE) === 'tiff');
+check('detectFormat returns bmp for BM header', Core.detectFormat(bmpV5Embedded) === 'bmp');
+check('detectFormat returns heic for ftypheif', Core.detectFormat(ftypHeif) === 'heic');
+check('detectFormat returns avif for mif1 with compatible brand avif', Core.detectFormat(ftypMif1Avif) === 'avif');
+check('detectFormat returns avif for mif1 with compatible brand avis', Core.detectFormat(ftypMif1Avis) === 'avif');
+check('detectFormat returns heic for mif1 with compatible brand heic', Core.detectFormat(ftypMif1Heic) === 'heic');
+
+// Read-only TIFF inspection & explicit refusal on clean
+const tr = await Core.inspect(tiff);
+check('TIFF inspect is read-only (supported: false) and reports exif, gps, software, author',
+  tr.format === 'tiff' && tr.supported === false &&
+  ['exif', 'gps', 'software', 'author'].every((c) => codes(tr).includes(c)),
+  JSON.stringify(tr));
+const tc = Core.clean(tiff);
+check('TIFF clean refuses explicitly (bytes: null, degraded: tiff)', tc.bytes === null && tc.degraded === 'tiff');
+
+// Read-only BMP inspection & explicit refusal on clean
+const brEmb = await Core.inspect(bmpV5Embedded);
+check('BMP V5 embedded ICC inspect is read-only and reports icc profile',
+  brEmb.format === 'bmp' && brEmb.supported === false &&
+  brEmb.findings.some((f) => f.code === 'icc' && f.detail.includes('32 bytes')),
+  JSON.stringify(brEmb));
+const brLink = await Core.inspect(bmpV5Linked);
+check('BMP V5 linked ICC inspect reports linked profile path',
+  brLink.format === 'bmp' && brLink.supported === false &&
+  brLink.findings.some((f) => f.code === 'icc' && f.detail.includes('sRGB.icc')),
+  JSON.stringify(brLink));
+const bc = Core.clean(bmpV5Embedded);
+check('BMP clean refuses explicitly (bytes: null, degraded: bmp)', bc.bytes === null && bc.degraded === 'bmp');
+
+// Synthetic ISOBMFF builder with meta (iinf/infe + iloc + idat) and uuid (XMP + C2PA)
+function buildIsoSample(ftypBox, exifTiff, xmpXmlStr) {
+  // Exif item payload: 4-byte offset=6 + "Exif\0\0" + tiff
+  const exifPayload = Core.concat([new Uint8Array([0, 0, 0, 6]), ascii('Exif\0\0'), exifTiff]);
+  const xmpPayload = ascii(xmpXmlStr);
+  // infe v2 for Exif (id=2) and mime XMP (id=3)
+  const infeExif = isoBox('infe', Core.concat([new Uint8Array([2, 0, 0, 0, 0, 2, 0, 0]), ascii('Exif'), ascii('Exif\0')]));
+  const infeXmp = isoBox('infe', Core.concat([new Uint8Array([2, 0, 0, 0, 0, 3, 0, 0]), ascii('mime'), ascii('XMP\0application/rdf+xml\0')]));
+  const iinf = isoBox('iinf', Core.concat([new Uint8Array([0, 0, 0, 0, 0, 2]), infeExif, infeXmp]));
+  // iloc v1 with construction_method=1 (idat offset), offset_size=4, length_size=4, base_offset_size=0, index_size=0
+  const ilocBuf = new Uint8Array(4 + 2 + 2 + 2 * (2 + 2 + 2 + 2 + 8));
+  const idv = new DataView(ilocBuf.buffer);
+  ilocBuf[0] = 1; // version 1
+  ilocBuf[4] = 0x44; // offset_size=4, length_size=4
+  ilocBuf[5] = 0x00; // base_offset_size=0, index_size=0
+  idv.setUint16(6, 2, false); // item_count = 2
+  // item 2 (Exif): offset=0, len=exifPayload.length
+  let p = 8;
+  idv.setUint16(p, 2, false); p += 2;
+  idv.setUint16(p, 1, false); p += 2; // method=1 (idat)
+  idv.setUint16(p, 0, false); p += 2; // data_ref
+  idv.setUint16(p, 1, false); p += 2; // extent_count=1
+  idv.setUint32(p, 0, false); p += 4;
+  idv.setUint32(p, exifPayload.length, false); p += 4;
+  // item 3 (XMP): offset=exifPayload.length, len=xmpPayload.length
+  idv.setUint16(p, 3, false); p += 2;
+  idv.setUint16(p, 1, false); p += 2;
+  idv.setUint16(p, 0, false); p += 2;
+  idv.setUint16(p, 1, false); p += 2;
+  idv.setUint32(p, exifPayload.length, false); p += 4;
+  idv.setUint32(p, xmpPayload.length, false);
+  const iloc = isoBox('iloc', ilocBuf);
+  const idat = isoBox('idat', Core.concat([exifPayload, xmpPayload]));
+  const meta = isoBox('meta', Core.concat([new Uint8Array(4), iinf, iloc, idat]));
+  // C2PA/JUMBF uuid box
+  const c2paUuid = new Uint8Array([0xd8, 0xfe, 0xc3, 0xd6, 0x1b, 0x0e, 0x48, 0x3c, 0x92, 0x97, 0x58, 0x28, 0x87, 0x7e, 0xc4, 0x81]);
+  const uuidC2pa = isoBox('uuid', Core.concat([c2paUuid, ascii('jumbc2pa-manifest')]));
+  return Core.concat([ftypBox, meta, uuidC2pa]);
+}
+
+const heicDirty = buildIsoSample(ftypHeif, tiff, pngXmpStr);
+const hr = await Core.inspect(heicDirty);
+check('HEIC (ftypheif) inspect is read-only and reports exif, gps, xmp, software, author, c2pa',
+  hr.format === 'heic' && hr.supported === false &&
+  ['exif', 'gps', 'xmp', 'software', 'author', 'c2pa'].every((c) => codes(hr).includes(c)),
+  JSON.stringify(hr));
+const hc = Core.clean(heicDirty);
+check('HEIC clean refuses explicitly (bytes: null, degraded: heic)', hc.bytes === null && hc.degraded === 'heic');
+
+const avifDirty = buildIsoSample(ftypMif1Avif, tiff, pngXmpStr);
+const ar = await Core.inspect(avifDirty);
+check('AVIF (mif1+avif) inspect is read-only and reports exif, gps, xmp, software, author, c2pa',
+  ar.format === 'avif' && ar.supported === false &&
+  ['exif', 'gps', 'xmp', 'software', 'author', 'c2pa'].every((c) => codes(ar).includes(c)),
+  JSON.stringify(ar));
+const ac = Core.clean(avifDirty);
+check('AVIF clean refuses explicitly (bytes: null, degraded: avif)', ac.bytes === null && ac.degraded === 'avif');
 
 /* ---------- I18N (12 locales) ---------- */
 console.log('I18N');
@@ -617,6 +818,14 @@ check('all 12 I18N locales list GIF in dropHint and statusUnsupported',
 check('all 12 I18N locales define statusDegraded',
   expectedLocales.every((loc) => I18N[loc] && typeof I18N[loc].statusDegraded === 'string' && I18N[loc].statusDegraded.includes('{fmt}')),
   expectedLocales.filter((loc) => !I18N[loc] || !I18N[loc].statusDegraded).join(','));
+check('all 12 I18N locales define f_icc and statusReadOnly without English fallback',
+  expectedLocales.every((loc) => {
+    const entry = I18N[loc];
+    if (!entry || !entry.f_icc || !entry.statusReadOnly || !entry.statusReadOnly.includes('{n}')) return false;
+    if (loc !== 'en' && (entry.f_icc === I18N.en.f_icc || entry.statusReadOnly === I18N.en.statusReadOnly)) return false;
+    return true;
+  }),
+  expectedLocales.filter((loc) => !I18N[loc] || !I18N[loc].f_icc || !I18N[loc].statusReadOnly).join(','));
 
 /* ---------- preview blob URL restrictions ---------- */
 console.log('Preview security');
@@ -647,18 +856,18 @@ const htmlBytes = ascii('<!doctype html><html><body>hi</body></html>');
 const avifBytes = Core.concat([new Uint8Array([0, 0, 0, 24]), ascii('ftypavif'), new Uint8Array(16)]);
 
 check('createPreviewUrl returns null for SVG without calling createObjectURL',
-  createPreviewUrl(svgBytes, Core.inspect(svgBytes)) === null && createdBlobs.length === 0);
+  createPreviewUrl(svgBytes, await Core.inspect(svgBytes)) === null && createdBlobs.length === 0);
 check('createPreviewUrl returns null for HTML without calling createObjectURL',
-  createPreviewUrl(htmlBytes, Core.inspect(htmlBytes)) === null && createdBlobs.length === 0);
+  createPreviewUrl(htmlBytes, await Core.inspect(htmlBytes)) === null && createdBlobs.length === 0);
 check('createPreviewUrl returns null for HEIC without calling createObjectURL',
-  createPreviewUrl(heic, Core.inspect(heic)) === null && createdBlobs.length === 0);
+  createPreviewUrl(heic, await Core.inspect(heic)) === null && createdBlobs.length === 0);
 check('createPreviewUrl returns null for AVIF without calling createObjectURL',
-  createPreviewUrl(avifBytes, Core.inspect(avifBytes)) === null && createdBlobs.length === 0);
+  createPreviewUrl(avifBytes, await Core.inspect(avifBytes)) === null && createdBlobs.length === 0);
 
-const jpegUrl = createPreviewUrl(jpegOrig, Core.inspect(jpegOrig));
-const pngUrl = createPreviewUrl(pngOrig, Core.inspect(pngOrig));
-const webpUrl = createPreviewUrl(webpExpectedClean, Core.inspect(webpExpectedClean));
-const gifUrl = createPreviewUrl(gif, Core.inspect(gif));
+const jpegUrl = createPreviewUrl(jpegOrig, await Core.inspect(jpegOrig));
+const pngUrl = createPreviewUrl(pngOrig, await Core.inspect(pngOrig));
+const webpUrl = createPreviewUrl(webpExpectedClean, await Core.inspect(webpExpectedClean));
+const gifUrl = createPreviewUrl(gif, await Core.inspect(gif));
 check('createPreviewUrl creates typed raster blobs for verified jpeg/png/webp/gif',
   Boolean(jpegUrl && pngUrl && webpUrl && gifUrl) &&
   createdBlobs.length === 4 &&
@@ -674,16 +883,34 @@ const statusHtmlMatch = html.match(/function statusHtml\(item\) \{[\s\S]*?\n\}/)
 const cardFnMatch = html.match(/function cardHtml\(item\) \{[\s\S]*?\n\}/);
 check('cardHtml extracted from site/index.html', Boolean(escMatch && fmtSizeMatch && statusHtmlMatch && cardFnMatch));
 const cardHtml = new Function('t', [escMatch[0], fmtSizeMatch[0], statusHtmlMatch[0], cardFnMatch[0], 'return cardHtml;'].join('\n'))((k) => k);
-const unsupportedCard = cardHtml({ id: 1, name: 'inert.svg', url: null, report: Core.inspect(svgBytes), cleaned: null });
+const unsupportedCard = cardHtml({ id: 1, name: 'inert.svg', url: null, report: await Core.inspect(svgBytes), cleaned: null });
 check('cardHtml renders static placeholder and no blob URL when item.url is null',
   unsupportedCard.includes('<div class="thumb" aria-hidden="true"></div>') &&
   !unsupportedCard.includes('<img class="thumb"') &&
   !unsupportedCard.includes('blob:'),
   unsupportedCard);
-const supportedCard = cardHtml({ id: 2, name: 'photo.png', url: pngUrl, report: Core.inspect(pngOrig), cleaned: null });
+const supportedCard = cardHtml({ id: 2, name: 'photo.png', url: pngUrl, report: await Core.inspect(pngOrig), cleaned: null });
 check('cardHtml renders img.thumb when item.url is present',
   supportedCard.includes('<img class="thumb" alt="" src="' + pngUrl + '">'),
   supportedCard);
+const cleanedIccpCard = cardHtml({
+  id: 3,
+  name: 'icc.png',
+  url: pngUrl,
+  report: prAdv,
+  cleaned: { bytes: pcAdv.bytes, removed: pcAdv.removed, recheck: prAdvAfter },
+});
+check('cleaned PNG with kept iCCP renders statusCleaned (not statusRecheckFail) and after count 0',
+  cleanedIccpCard.includes('statusCleaned') &&
+  !cleanedIccpCard.includes('statusRecheckFail') &&
+  cleanedIccpCard.includes('after: 0'),
+  cleanedIccpCard);
+const readOnlyHeicCard = cardHtml({ id: 4, name: 'phone.heic', url: null, report: hr, cleaned: null });
+check('read-only HEIC card renders findings above refusal notice',
+  readOnlyHeicCard.includes('statusReadOnly') &&
+  readOnlyHeicCard.includes('statusUnsupported') &&
+  readOnlyHeicCard.indexOf('<ul class="findings">') < readOnlyHeicCard.indexOf('statusUnsupported'),
+  readOnlyHeicCard);
 check('clearBtn guards URL.revokeObjectURL when item.url is null',
   /if\s*\(\s*i\.url\s*\)\s*URL\.revokeObjectURL\(\s*i\.url\s*\)/.test(html));
 
