@@ -369,14 +369,64 @@ const PixelWashCore = (() => {
     return findings;
   }
 
+  const MAX_XMP_PREVIEW_BYTES = 256 * 1024; // 256 KiB safety cap for XMP text preview
+  function isXmlTagBoundary(ch) {
+    return ch === 62 || ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 47; // > SP TAB LF CR /
+  }
+  function extractXmpAuthor(text) {
+    let pos = 0;
+    while (pos < text.length) {
+      const start = text.indexOf('<dc:creator', pos);
+      if (start < 0) return null;
+      const afterName = start + 11;
+      if (afterName >= text.length || !isXmlTagBoundary(text.charCodeAt(afterName))) {
+        pos = afterName;
+        continue;
+      }
+      const openEnd = text.indexOf('>', afterName);
+      if (openEnd < 0) return null;
+      if (text.charCodeAt(openEnd - 1) === 47) { // self-closing <dc:creator/>
+        pos = openEnd + 1;
+        continue;
+      }
+      const closeIdx = text.indexOf('</dc:creator>', openEnd + 1);
+      const blockEnd = closeIdx >= 0 ? closeIdx : text.length;
+      let liPos = openEnd + 1;
+      while (liPos < blockEnd) {
+        const liStart = text.indexOf('<rdf:li', liPos);
+        if (liStart < 0 || liStart >= blockEnd) break;
+        const liAfterName = liStart + 7;
+        if (liAfterName >= blockEnd || !isXmlTagBoundary(text.charCodeAt(liAfterName))) {
+          liPos = liAfterName;
+          continue;
+        }
+        const liOpenEnd = text.indexOf('>', liAfterName);
+        if (liOpenEnd < 0 || liOpenEnd >= blockEnd) break;
+        if (text.charCodeAt(liOpenEnd - 1) === 47) { // self-closing <rdf:li/>
+          liPos = liOpenEnd + 1;
+          continue;
+        }
+        const liClose = text.indexOf('<', liOpenEnd + 1);
+        if (liClose < 0 || liClose > blockEnd) break;
+        const val = text.slice(liOpenEnd + 1, liClose).trim();
+        if (val) return val;
+        liPos = liClose;
+      }
+      if (closeIdx < 0) return null;
+      pos = closeIdx + 13;
+    }
+    return null;
+  }
+
   function xmpFindings(xmpBytes) {
-    const text = te.decode(xmpBytes);
+    const preview = xmpBytes.length > MAX_XMP_PREVIEW_BYTES ? xmpBytes.subarray(0, MAX_XMP_PREVIEW_BYTES) : xmpBytes;
+    const text = te.decode(preview);
     const findings = [{ code: 'xmp', detail: 'XMP packet (' + xmpBytes.length + ' bytes)' }];
     if (/c2pa/i.test(text)) findings.push({ code: 'c2pa', detail: 'referenced in XMP' });
     const creator = text.match(/xmp:CreatorTool="([^"]+)"/) || text.match(/<xmp:CreatorTool>([^<]+)</);
     if (creator) findings.push({ code: 'software', detail: creator[1] });
-    const dcCreator = text.match(/<dc:creator>[\s\S]*?<rdf:li[^>]*>([^<]+)</);
-    if (dcCreator) findings.push({ code: 'author', detail: dcCreator[1] });
+    const dcCreator = extractXmpAuthor(text);
+    if (dcCreator) findings.push({ code: 'author', detail: dcCreator });
     return findings;
   }
 
