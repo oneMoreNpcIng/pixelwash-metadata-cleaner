@@ -129,7 +129,7 @@
     <p class="big" id="dropTitle"></p>
     <p class="hint" id="dropHint"></p>
     <button class="btn" id="browseBtn" type="button"></button>
-    <input type="file" id="fileInput" accept="image/*,.heic,.heif,.avif" multiple class="hidden">
+    <input type="file" id="fileInput" accept="image/jpeg,image/png,image/webp,image/gif,.jpg,.jpeg,.png,.webp,.heic,.heif,.avif" multiple class="hidden">
   </div>
 
   <div class="toolbar hidden" id="toolbar">
@@ -662,6 +662,18 @@ function cleanedName(item) {
   if (dot > 0) return safeName.slice(0, dot) + '-cleaned' + safeName.slice(dot);
   return safeName + '-cleaned' + (extByFormat[item.report.format] || '');
 }
+const PREVIEW_MIME_BY_FORMAT = Object.freeze({
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+});
+function createPreviewUrl(buf, report) {
+  const mime = report && Object.prototype.hasOwnProperty.call(PREVIEW_MIME_BY_FORMAT, report.format)
+    ? PREVIEW_MIME_BY_FORMAT[report.format]
+    : null;
+  return mime ? URL.createObjectURL(new Blob([buf], { type: mime })) : null;
+}
 function downloadBlob(blob, filename) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -706,7 +718,9 @@ function statusHtml(item) {
 function cardHtml(item) {
   const r = item.report;
   let html = '<article class="card"><div class="head">';
-  html += '<img class="thumb" alt="" src="' + item.url + '">';
+  html += item.url
+    ? '<img class="thumb" alt="" src="' + esc(item.url) + '">'
+    : '<div class="thumb" aria-hidden="true"></div>';
   html += '<div><div class="fname">' + esc(item.name) + '</div>';
   html += '<div class="fmeta">' + esc(r.format.toUpperCase()) + ' · ' + fmtSize(r.size) + '</div></div></div>';
   html += statusHtml(item);
@@ -772,12 +786,13 @@ function cleanItem(item) {
 async function addFiles(fileList) {
   for (const file of fileList) {
     const buf = new Uint8Array(await file.arrayBuffer());
+    const report = PixelWashCore.inspect(buf);
     items.push({
       id: nextId++,
       name: file.name || 'image',
       bytes: buf,
-      url: URL.createObjectURL(file),
-      report: PixelWashCore.inspect(buf),
+      url: createPreviewUrl(buf, report),
+      report,
       cleaned: null,
     });
   }
@@ -817,7 +832,7 @@ function init() {
 
   $('cleanAllBtn').addEventListener('click', () => { items.forEach(cleanItem); render(); });
   $('clearBtn').addEventListener('click', () => {
-    items.forEach((i) => URL.revokeObjectURL(i.url));
+    items.forEach((i) => { if (i.url) URL.revokeObjectURL(i.url); });
     items.length = 0; render();
   });
   $('zipBtn').addEventListener('click', () => {
