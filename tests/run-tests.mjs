@@ -376,6 +376,43 @@ check('clean preserves ICCP/ALPH/VP8L losslessly (exact bytes)', eq(wc2.bytes, w
   wc2.bytes.length + ' vs ' + webpExpectedClean.length);
 check('re-inspect prefixed/C2PA WebP after clean: zero findings', (await Core.inspect(wc2.bytes)).findings.length === 0);
 
+// WebP with multiple odd-length C2PA/JUMB chunks placed before trailing VP8L image chunk
+const webpMultiExpected = buildWebp([
+  webpChunk('VP8X', vp8xCleanExpected),
+  iccpChunk,
+  vp8lChunk,
+]);
+const webpMultiC2paDirty = buildWebp([
+  webpChunk('VP8X', vp8xCleanExpected),
+  webpChunk('C2PA', ascii('jumbc2pa-manifest-marker')), // 24 bytes (even)
+  iccpChunk,
+  webpChunk('JUMB', ascii('jumb-odd-marker-1')),        // 17 bytes (odd)
+  webpChunk('C2PA', ascii('c2pa-odd-marker-2')),        // 17 bytes (odd)
+  vp8lChunk,
+  webpChunk('JUMB', ascii('jumb-tail-marker!')),        // 17 bytes (odd)
+]);
+const wr3 = await Core.inspect(webpMultiC2paDirty);
+check('multi C2PA/JUMB WebP inspect reports all 4 c2pa findings',
+  wr3.findings.filter((f) => f.code === 'c2pa').length === 4,
+  JSON.stringify(wr3.findings));
+const wc3 = Core.clean(webpMultiC2paDirty);
+const wchunks3 = Core._internals.webpChunks(wc3.bytes);
+const wc3Ascii = Buffer.from(wc3.bytes).toString('latin1');
+check('multi C2PA/JUMB WebP clean drops all C2PA/JUMB chunks',
+  !wchunks3.some((c) => c.type === 'C2PA' || c.type === 'JUMB') && wc3.removed.length === 4,
+  wc3.removed.join(','));
+check('multi C2PA/JUMB WebP clean strips all payload markers',
+  !wc3Ascii.includes('jumbc2pa-manifest-marker') &&
+  !wc3Ascii.includes('jumb-odd-marker-1') &&
+  !wc3Ascii.includes('c2pa-odd-marker-2') &&
+  !wc3Ascii.includes('jumb-tail-marker!'));
+check('multi C2PA/JUMB WebP clean preserves RIFF size and trailing VP8L losslessly',
+  new DataView(wc3.bytes.buffer, wc3.bytes.byteOffset).getUint32(4, true) === wc3.bytes.length - 8 &&
+  eq(wc3.bytes, webpMultiExpected),
+  wc3.bytes.length + ' vs ' + webpMultiExpected.length);
+check('multi C2PA/JUMB WebP re-inspect after clean: zero findings',
+  (await Core.inspect(wc3.bytes)).findings.length === 0);
+
 /* ---------- GIF ---------- */
 console.log('GIF');
 function gifSubBlocks(data) {

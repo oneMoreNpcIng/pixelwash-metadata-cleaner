@@ -23,7 +23,7 @@ Cleaning is byte-level surgery, not re-encoding:
 |---|---|---|
 | JPEG | APP1 (EXIF + XMP), APP13 (Photoshop/IPTC), COM, APP11 C2PA/JUMBF | JFIF header, ICC profile, quant/Huffman tables, scan data |
 | PNG | `tEXt`, `iTXt`, `zTXt`, `eXIf`, `caBX` (C2PA), `tIME` | IHDR, PLTE, IDAT, color chunks |
-| WebP | `EXIF`, `XMP ` chunks (+ VP8X flags cleared) | VP8/VP8L image data, ICC, alpha, animation |
+| WebP | `EXIF`, `XMP `, `C2PA`, `JUMB` chunks (+ VP8X flags cleared) | VP8/VP8L image data, ICC, alpha, animation |
 
 Pixels are never decoded or re-encoded, so a cleaned file is
 bit-identical in image data to the original. The test suite proves
