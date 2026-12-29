@@ -306,6 +306,176 @@ check('clean preserves ICCP/ALPH/VP8L losslessly (exact bytes)', eq(wc2.bytes, w
   wc2.bytes.length + ' vs ' + webpExpectedClean.length);
 check('re-inspect prefixed/C2PA WebP after clean: zero findings', Core.inspect(wc2.bytes).findings.length === 0);
 
+/* ---------- GIF ---------- */
+console.log('GIF');
+function gifSubBlocks(data) {
+  const parts = [];
+  for (let i = 0; i < data.length; i += 255) {
+    const chunk = data.subarray(i, Math.min(i + 255, data.length));
+    parts.push(new Uint8Array([chunk.length]), chunk);
+  }
+  parts.push(new Uint8Array([0]));
+  return Core.concat(parts);
+}
+function gifAppExt(appId, payload, rawPayload = false) {
+  return Core.concat([
+    new Uint8Array([0x21, 0xff, 11]),
+    ascii(appId),
+    rawPayload ? payload : gifSubBlocks(payload),
+  ]);
+}
+function gifCommentExt(text) {
+  return Core.concat([new Uint8Array([0x21, 0xfe]), gifSubBlocks(ascii(text))]);
+}
+function gifPlainTextExt(text) {
+  const gridHeader = new Uint8Array([12, 0, 0, 0, 0, 1, 0, 1, 0, 8, 8, 0, 1]);
+  return Core.concat([new Uint8Array([0x21, 0x01]), gridHeader, gifSubBlocks(ascii(text))]);
+}
+function gifAdobeMagicTrailer() {
+  const t = new Uint8Array(258);
+  t[0] = 0x01;
+  for (let i = 0; i < 255; i++) t[1 + i] = 0xff - i;
+  t[256] = 0x00;
+  t[257] = 0x00;
+  return t;
+}
+
+// 2-frame animated GIF89a with GCT, NETSCAPE2.0, ANIMEXTS1.0, ICCRGBG1012, GCEs, and frame 2 LCT
+const gifHeaderLsdGct = Core.concat([
+  ascii('GIF89a'),
+  new Uint8Array([
+    1, 0, 1, 0,       // 1x1 logical screen
+    0x80, 0, 0,       // GCT flag=1, size=0 (2 colors = 6 bytes)
+    0xff, 0x00, 0x00, // color 0: red
+    0x00, 0x00, 0xff, // color 1: blue
+  ]),
+]);
+const gifNetscape = gifAppExt('NETSCAPE2.0', new Uint8Array([0x01, 0x00, 0x00]));
+const gifAnimexts = gifAppExt('ANIMEXTS1.0', new Uint8Array([0x01, 0x00, 0x00]));
+const gifIcc = gifAppExt('ICCRGBG1012', new Uint8Array([0x10, 0x20, 0x30, 0x40]));
+const gifGce1 = new Uint8Array([0x21, 0xf9, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00]);
+const gifFrame1 = new Uint8Array([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00]);
+const gifGce2 = new Uint8Array([0x21, 0xf9, 0x04, 0x00, 0x14, 0x00, 0x00, 0x00]);
+const gifFrame2WithLct = new Uint8Array([
+  0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0x80, // LCT flag=1, size=0 (2 colors = 6 bytes)
+  0x00, 0xff, 0x00, 0xff, 0xff, 0x00, // LCT colors
+  0x02, 0x02, 0x4c, 0x01, 0x00,       // LZW min code size + data + terminator
+]);
+const gifTrailer = new Uint8Array([0x3b]);
+
+const gifAnimOrig = Core.concat([
+  gifHeaderLsdGct,
+  gifNetscape,
+  gifAnimexts,
+  gifIcc,
+  gifGce1,
+  gifFrame1,
+  gifGce2,
+  gifFrame2WithLct,
+  gifTrailer,
+]);
+const gifXmpXml = ascii('<x:xmpmeta><rdf:RDF><rdf:Description xmp:CreatorTool="GifStudio 3.0" xmlns:c2pa="http://c2pa.org/"/></rdf:RDF></x:xmpmeta>');
+const gifAnimDirty = Core.concat([
+  gifHeaderLsdGct,
+  gifNetscape,
+  gifCommentExt('hidden gif comment'),
+  gifAnimexts,
+  gifIcc,
+  gifPlainTextExt('overlay watermark text'),
+  gifGce1,
+  gifFrame1,
+  gifAppExt('XMP DataXMP', gifXmpXml),
+  gifGce2,
+  gifFrame2WithLct,
+  gifTrailer,
+]);
+
+check('sample is a GIF', Core.detectFormat(gifAnimDirty) === 'gif');
+const gifParsed = Core._internals.gifBlocks(gifAnimDirty);
+check('_internals.gifBlocks parses valid animated GIF blocks',
+  gifParsed.valid && gifParsed.version === 'GIF89a' && gifParsed.headerEnd === gifHeaderLsdGct.length && gifParsed.blocks.length === 11,
+  JSON.stringify({ valid: gifParsed.valid, version: gifParsed.version, headerEnd: gifParsed.headerEnd, count: gifParsed.blocks.length }));
+
+const gr = Core.inspect(gifAnimDirty);
+check('GIF inspect reports supported: true', gr.format === 'gif' && gr.supported === true);
+for (const code of ['comment', 'text', 'xmp', 'c2pa', 'software']) {
+  check('GIF inspect finds ' + code, codes(gr).includes(code), codes(gr).join(','));
+}
+check('GIF comment text read', gr.findings.some((f) => f.code === 'comment' && f.detail.includes('hidden gif comment')));
+check('GIF plain-text content read', gr.findings.some((f) => f.code === 'text' && f.detail.includes('overlay watermark text')));
+check('GIF XMP CreatorTool read', gr.findings.some((f) => f.code === 'software' && f.detail.includes('GifStudio 3.0')));
+
+const gcAnim = Core.clean(gifAnimDirty);
+check('GIF clean restores original animated GIF bytes exactly (lossless, preserves NETSCAPE2.0/ANIMEXTS1.0/ICC/GCE/LCT/LZW)',
+  gcAnim.bytes !== null && eq(gcAnim.bytes, gifAnimOrig),
+  (gcAnim.bytes ? gcAnim.bytes.length : 'null') + ' vs ' + gifAnimOrig.length);
+check('GIF removed list covers Comment, Plain-Text, and XMP DataXMP',
+  gcAnim.removed.length === 3 &&
+  gcAnim.removed.includes('Comment extension') &&
+  gcAnim.removed.includes('Plain-Text extension') &&
+  gcAnim.removed.includes('XMP DataXMP extension'),
+  gcAnim.removed.join(','));
+check('GIF re-inspect after clean: zero findings', Core.inspect(gcAnim.bytes).findings.length === 0);
+
+// Adobe magic-trailer XMP in GIF
+const gifMagicXmpDirty = Core.concat([
+  gifHeaderLsdGct,
+  gifNetscape,
+  gifAppExt('XMP DataXMP', Core.concat([gifXmpXml, gifAdobeMagicTrailer()]), true),
+  gifGce1,
+  gifFrame1,
+  gifTrailer,
+]);
+const gifMagicExpected = Core.concat([gifHeaderLsdGct, gifNetscape, gifGce1, gifFrame1, gifTrailer]);
+const grMagic = Core.inspect(gifMagicXmpDirty);
+check('GIF Adobe magic-trailer XMP inspect finds xmp, c2pa, software',
+  ['xmp', 'c2pa', 'software'].every((c) => codes(grMagic).includes(c)),
+  codes(grMagic).join(','));
+const gcMagic = Core.clean(gifMagicXmpDirty);
+check('GIF Adobe magic-trailer XMP cleans losslessly',
+  gcMagic.bytes !== null && eq(gcMagic.bytes, gifMagicExpected) && Core.inspect(gcMagic.bytes).findings.length === 0);
+
+// Dirty GIF87a
+const gif87Orig = Core.concat([
+  ascii('GIF87a'),
+  new Uint8Array([1, 0, 1, 0, 0x80, 0, 0, 0, 0, 0, 255, 255, 255]),
+  gifFrame1,
+  gifTrailer,
+]);
+const gif87Dirty = Core.concat([
+  gif87Orig.subarray(0, gif87Orig.length - 1),
+  gifCommentExt('gif87a secret comment'),
+  gifTrailer,
+]);
+const gr87 = Core.inspect(gif87Dirty);
+check('GIF87a inspect finds comment', gr87.supported && codes(gr87).includes('comment'));
+const gc87 = Core.clean(gif87Dirty);
+check('GIF87a clean restores original bytes exactly',
+  gc87.bytes !== null && eq(gc87.bytes, gif87Orig) && Core.inspect(gc87.bytes).findings.length === 0);
+
+// Already-clean GIF identity
+check('already-clean GIF: zero findings, bytes identical',
+  Core.inspect(gifAnimOrig).findings.length === 0 &&
+  Core.clean(gifAnimOrig).removed.length === 0 &&
+  eq(Core.clean(gifAnimOrig).bytes, gifAnimOrig));
+
+// Malformed / truncated GIFs degrade explicitly without throwing
+const gifMissingTrailer = gifAnimOrig.subarray(0, gifAnimOrig.length - 1);
+const gifTruncatedSub = gifAnimOrig.subarray(0, gifAnimOrig.length - 4);
+const gifBadIntroducer = Core.concat([gifHeaderLsdGct, new Uint8Array([0x42, 0x00]), gifTrailer]);
+const gifBadVersion = Core.concat([ascii('GIF99a'), gifHeaderLsdGct.subarray(6), gifTrailer]);
+for (const [label, sample] of [
+  ['missing trailer', gifMissingTrailer],
+  ['truncated sub-block', gifTruncatedSub],
+  ['unrecognized block introducer', gifBadIntroducer],
+  ['invalid GIF version', gifBadVersion],
+]) {
+  const res = Core.clean(sample);
+  check('malformed GIF (' + label + ') degrades explicitly',
+    res.bytes === null && res.removed.length === 0 && res.degraded === 'gif',
+    JSON.stringify(res));
+}
+
 /* ---------- ZIP ---------- */
 console.log('ZIP');
 const zip = Core.makeZip([
@@ -360,7 +530,10 @@ check('cleanedName sanitizes traversal paths',
 check('cleanedName falls back with format extension on traversal/dot-only/empty names',
   cleanedName({ name: '../..', report: { format: 'png' } }) === 'image-cleaned.png' &&
   cleanedName({ name: '...', report: { format: 'jpeg' } }) === 'image-cleaned.jpg' &&
-  cleanedName({ name: '/', report: { format: 'webp' } }) === 'image-cleaned.webp');
+  cleanedName({ name: '/', report: { format: 'webp' } }) === 'image-cleaned.webp' &&
+  cleanedName({ name: '/', report: { format: 'gif' } }) === 'image-cleaned.gif');
+check('cleanedName preserves GIF extension',
+  cleanedName({ name: 'anim.gif', report: { format: 'gif' } }) === 'anim-cleaned.gif');
 check('cleanedName preserves normal Unicode names',
   cleanedName({ name: '照片.jpg', report: { format: 'jpeg' } }) === '照片-cleaned.jpg');
 
@@ -420,14 +593,29 @@ try {
 /* ---------- degradation paths ---------- */
 console.log('Degradation');
 const gif = ascii('GIF89a' + '\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff!\xf9\x04\0\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;');
-check('GIF detected, unsupported', Core.inspect(gif).format === 'gif' && !Core.inspect(gif).supported);
-const gc = Core.clean(gif);
-check('GIF clean degrades explicitly (no re-encode)', gc.bytes === null && gc.degraded === 'gif');
+check('clean 1x1 GIF detected, supported, and unchanged on clean',
+  Core.inspect(gif).format === 'gif' && Core.inspect(gif).supported && eq(Core.clean(gif).bytes, gif));
+const gifTruncated = gif.subarray(0, gif.length - 1);
+const gcTrunc = Core.clean(gifTruncated);
+check('truncated GIF clean degrades explicitly (no re-encode)', gcTrunc.bytes === null && gcTrunc.degraded === 'gif');
 const heic = Core.concat([new Uint8Array([0, 0, 0, 24]), ascii('ftypheic'), new Uint8Array(16)]);
 check('HEIC detected + degraded', Core.clean(heic).degraded === 'heic');
 check('unknown bytes degraded', Core.clean(ascii('not an image at all')).bytes === null);
 check('already-clean PNG: no findings, bytes unchanged',
   Core.inspect(pngOrig).findings.length === 0 && eq(Core.clean(pngOrig).bytes, pngOrig));
+
+/* ---------- I18N (12 locales) ---------- */
+console.log('I18N');
+const i18nMatch = html.match(/const I18N = \{[\s\S]*?\n\};/);
+check('I18N table extracted from site/index.html', Boolean(i18nMatch));
+const I18N = new Function(i18nMatch[0] + '; return I18N;')();
+const expectedLocales = ['en', 'zh', 'ja', 'ko', 'es', 'fr', 'de', 'pt', 'it', 'ru', 'ar', 'hi'];
+check('all 12 I18N locales list GIF in dropHint and statusUnsupported',
+  expectedLocales.every((loc) => I18N[loc] && I18N[loc].dropHint.includes('GIF') && I18N[loc].statusUnsupported.includes('GIF')),
+  expectedLocales.filter((loc) => !I18N[loc] || !I18N[loc].dropHint.includes('GIF') || !I18N[loc].statusUnsupported.includes('GIF')).join(','));
+check('all 12 I18N locales define statusDegraded',
+  expectedLocales.every((loc) => I18N[loc] && typeof I18N[loc].statusDegraded === 'string' && I18N[loc].statusDegraded.includes('{fmt}')),
+  expectedLocales.filter((loc) => !I18N[loc] || !I18N[loc].statusDegraded).join(','));
 
 /* ---------- preview blob URL restrictions ---------- */
 console.log('Preview security');
