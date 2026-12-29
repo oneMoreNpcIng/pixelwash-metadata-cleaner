@@ -1,0 +1,214 @@
+// PixelWash core tests — run: node tests/run-tests.mjs
+// Extracts the core block verbatim from site/index.html so the tested
+// code is exactly the shipped code. Samples are built by injecting
+// metadata into real 1x1 images; cleaning must restore the original
+// bytes exactly (lossless proof).
+import { readFileSync, writeFileSync, mkdtempSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const html = readFileSync(join(root, 'site/index.html'), 'utf8');
+const coreCode = html.split('/* CORE START */')[1].split('/* CORE END */')[0];
+const Core = new Function(coreCode + '; return PixelWashCore;')();
+
+let passed = 0, failed = 0;
+function check(name, cond, extra = '') {
+  if (cond) { passed++; console.log('  ok  ' + name); }
+  else { failed++; console.log('FAIL  ' + name + (extra ? ' — ' + extra : '')); }
+}
+const eq = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+const codes = (r) => r.findings.map((f) => f.code);
+const b64 = (s) => new Uint8Array(Buffer.from(s, 'base64'));
+const ascii = (s) => new Uint8Array([...s].map((c) => c.charCodeAt(0)));
+
+/* ---------- sample builders ---------- */
+// Little-endian TIFF with Make/Software/Artist + GPS IFD pointer.
+function buildTiff() {
+  const strings = [];
+  const entries = [
+    { tag: 0x010f, value: 'TestCam' },
+    { tag: 0x0131, value: 'SecretSoft 1.0' },
+    { tag: 0x013b, value: 'Jane Doe' },
+  ];
+  const headerLen = 8;
+  const ifdLen = 2 + (entries.length + 1) * 12 + 4; // +1 for GPS pointer entry
+  let strOff = headerLen + ifdLen;
+  for (const e of entries) { e.offset = strOff; strOff += e.value.length + 1; }
+  const gpsOff = strOff;
+  const gpsLen = 2 + 2 * 12 + 4;
+  const buf = new Uint8Array(gpsOff + gpsLen);
+  const dv = new DataView(buf.buffer);
+  buf.set(ascii('II'), 0); dv.setUint16(2, 42, true); dv.setUint32(4, 8, true);
+  dv.setUint16(8, entries.length + 1, true);
+  entries.forEach((e, i) => {
+    const o = 10 + i * 12;
+    dv.setUint16(o, e.tag, true); dv.setUint16(o + 2, 2, true);
+    dv.setUint32(o + 4, e.value.length + 1, true); dv.setUint32(o + 8, e.offset, true);
+    buf.set(ascii(e.value + '\0'), e.offset);
+  });
+  const g = 10 + entries.length * 12;
+  dv.setUint16(g, 0x8825, true); dv.setUint16(g + 2, 4, true);
+  dv.setUint32(g + 4, 1, true); dv.setUint32(g + 8, gpsOff, true);
+  dv.setUint16(8 + ifdLen - 4, 0, true); // next IFD = none
+  dv.setUint16(gpsOff, 2, true); // 2 GPS tags
+  dv.setUint16(gpsOff + 2, 0x0001, true); dv.setUint16(gpsOff + 4, 2, true);
+  dv.setUint32(gpsOff + 6, 2, true); buf.set(ascii('N\0'), gpsOff + 10);
+  dv.setUint16(gpsOff + 14, 0x0002, true); dv.setUint16(gpsOff + 16, 5, true);
+  dv.setUint32(gpsOff + 18, 3, true); dv.setUint32(gpsOff + 22, gpsOff, true);
+  return buf;
+}
+function jpegSegment(marker, data) {
+  const out = new Uint8Array(4 + data.length);
+  out[0] = 0xff; out[1] = marker;
+  const len = data.length + 2;
+  out[2] = len >> 8; out[3] = len & 0xff;
+  out.set(data, 4);
+  return out;
+}
+function pngChunk(type, data) {
+  const out = new Uint8Array(12 + data.length);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, data.length, false);
+  out.set(ascii(type), 4);
+  out.set(data, 8);
+  const crcInput = out.subarray(4, 8 + data.length);
+  dv.setUint32(8 + data.length, Core.crc32(crcInput), false);
+  return out;
+}
+function webpChunk(type, data) {
+  const pad = data.length % 2;
+  const out = new Uint8Array(8 + data.length + pad);
+  out.set(ascii(type), 0);
+  new DataView(out.buffer).setUint32(4, data.length, true);
+  out.set(data, 8);
+  return out;
+}
+const tiff = buildTiff();
+
+/* ---------- JPEG ---------- */
+console.log('JPEG');
+const jpegOrig = b64('/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAUAQEAAAAAAAAAAAAAAAAAAAAA/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AvwH/2Q==');
+check('sample is a JPEG', Core.detectFormat(jpegOrig) === 'jpeg');
+const xmp = ascii('http://ns.adobe.com/xap/1.0/\0<x:xmpmeta><rdf:RDF><rdf:Description xmp:CreatorTool="AI Gen 2.0" xmlns:c2pa="http://c2pa.org/"/></rdf:RDF></x:xmpmeta>');
+const jpegDirty = Core.concat([
+  jpegOrig.subarray(0, 2),
+  jpegSegment(0xe1, Core.concat([ascii('Exif\0\0'), tiff])),
+  jpegSegment(0xe1, xmp),
+  jpegSegment(0xed, ascii('Photoshop 3.0\0IPTC caption data')),
+  jpegSegment(0xfe, ascii('generated with a secret prompt')),
+  jpegSegment(0xeb, ascii('\0\0\0\x10jumbc2pa-manifest-store')),
+  jpegOrig.subarray(2),
+]);
+const jr = Core.inspect(jpegDirty);
+for (const code of ['exif', 'gps', 'software', 'author', 'xmp', 'c2pa', 'photoshop', 'comment']) {
+  check('inspect finds ' + code, codes(jr).includes(code), codes(jr).join(','));
+}
+check('software value read', jr.findings.some((f) => f.code === 'software' && f.detail.includes('SecretSoft')));
+check('author value read', jr.findings.some((f) => f.code === 'author' && f.detail.includes('Jane Doe')));
+const jc = Core.clean(jpegDirty);
+check('clean restores original bytes exactly (lossless)', eq(jc.bytes, jpegOrig),
+  jc.bytes.length + ' vs ' + jpegOrig.length);
+check('removed list covers APP1/APP13/COM/APP11', jc.removed.length === 5, jc.removed.join(','));
+check('re-inspect after clean: zero findings', Core.inspect(jc.bytes).findings.length === 0);
+
+/* ---------- PNG ---------- */
+console.log('PNG');
+const pngOrig = b64('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=='); // 1x1 red, CRCs verified
+check('sample is a PNG', Core.detectFormat(pngOrig) === 'png');
+const ihdrEnd = Core._internals.pngChunks(pngOrig)[0].end;
+const workflow = JSON.stringify({ 1: { class_type: 'KSampler', inputs: { seed: 42 } } });
+const pngDirty = Core.concat([
+  pngOrig.subarray(0, ihdrEnd),
+  pngChunk('tEXt', ascii('parameters\0masterpiece, best quality\nSteps: 20, Sampler: Euler, CFG scale: 7')),
+  pngChunk('tEXt', ascii('Author\0Jane Doe')),
+  pngChunk('iTXt', Core.concat([ascii('workflow\0'), new Uint8Array([0, 0]), ascii('\0\0'), ascii(workflow)])),
+  pngChunk('zTXt', Core.concat([ascii('Description\0'), new Uint8Array([0]), ascii('compressed-bytes-here')])),
+  pngChunk('eXIf', tiff),
+  pngChunk('caBX', ascii('jumbc2pa-manifest')),
+  pngChunk('tIME', new Uint8Array([0x07, 0xe8, 1, 1, 0, 0, 0])),
+  pngOrig.subarray(ihdrEnd),
+]);
+const pr = Core.inspect(pngDirty);
+for (const code of ['sd', 'comfyui', 'author', 'exif', 'gps', 'c2pa', 'text']) {
+  check('inspect finds ' + code, codes(pr).includes(code), codes(pr).join(','));
+}
+check('SD parameters excerpt shown', pr.findings.some((f) => f.code === 'sd' && f.detail.includes('Steps: 20')));
+check('ComfyUI workflow excerpt shown', pr.findings.some((f) => f.code === 'comfyui' && f.detail.includes('KSampler')));
+const pc = Core.clean(pngDirty);
+check('clean restores original bytes exactly (lossless)', eq(pc.bytes, pngOrig),
+  pc.bytes.length + ' vs ' + pngOrig.length);
+check('re-inspect after clean: zero findings', Core.inspect(pc.bytes).findings.length === 0);
+// every kept chunk CRC still valid
+let crcOk = true;
+for (const ch of Core._internals.pngChunks(pc.bytes)) {
+  const stored = new DataView(pc.bytes.buffer, pc.bytes.byteOffset + ch.end - 4).getUint32(0, false);
+  if (stored !== Core.crc32(pc.bytes.subarray(ch.start + 4, ch.dataEnd))) crcOk = false;
+}
+check('all chunk CRCs valid after clean', crcOk);
+
+/* ---------- WebP (synthetic extended file) ---------- */
+console.log('WebP');
+const vp8xData = new Uint8Array(10);
+vp8xData[0] = 0x08 | 0x04; // EXIF + XMP flags
+const webpBody = Core.concat([
+  webpChunk('VP8X', vp8xData),
+  webpChunk('EXIF', tiff),
+  webpChunk('XMP ', ascii('<x:xmpmeta xmp:CreatorTool="AI Gen 2.0" c2pa="1"/>')),
+  webpChunk('VP8L', new Uint8Array([0x2f, 0x00, 0x00, 0x00, 0x00])),
+]);
+const webpDirty = new Uint8Array(12 + webpBody.length);
+webpDirty.set(ascii('RIFF'), 0);
+new DataView(webpDirty.buffer).setUint32(4, 4 + webpBody.length, true);
+webpDirty.set(ascii('WEBP'), 8);
+webpDirty.set(webpBody, 12);
+const wr = Core.inspect(webpDirty);
+for (const code of ['exif', 'gps', 'xmp', 'c2pa', 'software']) {
+  check('inspect finds ' + code, codes(wr).includes(code), codes(wr).join(','));
+}
+const wc = Core.clean(webpDirty);
+const wchunks = Core._internals.webpChunks(wc.bytes);
+check('EXIF/XMP chunks removed', !wchunks.some((c) => c.type === 'EXIF' || c.type === 'XMP '));
+check('VP8X EXIF/XMP flags cleared', (wc.bytes[wchunks[0].dataStart] & 0x0c) === 0);
+check('RIFF size field correct', new DataView(wc.bytes.buffer, wc.bytes.byteOffset).getUint32(4, true) === wc.bytes.length - 8);
+check('re-inspect after clean: zero findings', Core.inspect(wc.bytes).findings.length === 0);
+
+/* ---------- ZIP ---------- */
+console.log('ZIP');
+const zip = Core.makeZip([
+  { name: 'a-cleaned.png', data: pc.bytes },
+  { name: '照片-cleaned.jpg', data: jc.bytes },
+]);
+check('zip local header signature', new DataView(zip.buffer, zip.byteOffset).getUint32(0, true) === 0x04034b50);
+const eocdOff = zip.length - 22;
+const eocd = new DataView(zip.buffer, zip.byteOffset + eocdOff);
+check('zip EOCD signature + count', eocd.getUint32(0, true) === 0x06054b50 && eocd.getUint16(10, true) === 2);
+try {
+  const dir = mkdtempSync(join(tmpdir(), 'pixelwash-'));
+  const zipPath = join(dir, 'out.zip');
+  writeFileSync(zipPath, zip);
+  const listing = execFileSync('python3', ['-c',
+    'import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); print(z.testzip()); print([ (i.filename, i.file_size) for i in z.infolist() ])',
+    zipPath], { encoding: 'utf8' });
+  check('python zipfile validates CRCs (testzip=None)', listing.includes('None'), listing.trim());
+  check('python zipfile lists unicode name', listing.includes('照片-cleaned.jpg'), listing.trim());
+} catch (e) {
+  check('python zipfile validation ran', false, String(e).slice(0, 200));
+}
+
+/* ---------- degradation paths ---------- */
+console.log('Degradation');
+const gif = ascii('GIF89a' + '\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff!\xf9\x04\0\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;');
+check('GIF detected, unsupported', Core.inspect(gif).format === 'gif' && !Core.inspect(gif).supported);
+const gc = Core.clean(gif);
+check('GIF clean degrades explicitly (no re-encode)', gc.bytes === null && gc.degraded === 'gif');
+const heic = Core.concat([new Uint8Array([0, 0, 0, 24]), ascii('ftypheic'), new Uint8Array(16)]);
+check('HEIC detected + degraded', Core.clean(heic).degraded === 'heic');
+check('unknown bytes degraded', Core.clean(ascii('not an image at all')).bytes === null);
+check('already-clean PNG: no findings, bytes unchanged',
+  Core.inspect(pngOrig).findings.length === 0 && eq(Core.clean(pngOrig).bytes, pngOrig));
+
+console.log('\n' + passed + ' passed, ' + failed + ' failed');
+process.exit(failed ? 1 : 0);

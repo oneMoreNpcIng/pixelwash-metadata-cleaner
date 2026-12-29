@@ -1,0 +1,11 @@
+# Local agent/workspace state — this is a public repo, keep it clean
+.stitch.json
+.stitch/
+.DS_Store
+*.local
+node_modules/
+dist/
+*.zip
+# Test scratch
+tests/tmp/
+acceptance/
