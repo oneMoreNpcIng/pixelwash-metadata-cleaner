@@ -720,7 +720,7 @@ check('homepage internal nav links to all 7 intent routes',
 
 // Run generator in memory and verify zero drift on disk
 const generatedFiles = buildAllFiles(html, DEFAULT_SITE_URL);
-check('generator produces 9 files (7 landing pages + sitemap.xml + robots.txt)', generatedFiles.size === 9, String(generatedFiles.size));
+check('generator produces 19 files (7 landing pages + sitemap + robots, mirrored at repo root for Pages, plus root index.html)', generatedFiles.size === 19, String(generatedFiles.size));
 
 const seenTitles = new Set();
 const seenDescs = new Set();

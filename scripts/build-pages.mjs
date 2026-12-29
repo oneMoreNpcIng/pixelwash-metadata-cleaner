@@ -211,10 +211,17 @@ export function buildRobotsTxt(siteUrl = DEFAULT_SITE_URL) {
 export function buildAllFiles(templateHtml, siteUrl = DEFAULT_SITE_URL) {
   const files = new Map();
   for (const page of PAGES) {
-    files.set(`site/${page.slug}/index.html`, buildLandingPageHtml(templateHtml, page, siteUrl));
+    const html = buildLandingPageHtml(templateHtml, page, siteUrl);
+    files.set(`site/${page.slug}/index.html`, html);
+    // GitHub Pages serves the repo root, so mirror every page at root too;
+    // canonical/sitemap URLs point at the root copies.
+    files.set(`${page.slug}/index.html`, html);
   }
+  files.set('index.html', templateHtml);
   files.set('site/sitemap.xml', buildSitemapXml(siteUrl));
+  files.set('sitemap.xml', buildSitemapXml(siteUrl));
   files.set('site/robots.txt', buildRobotsTxt(siteUrl));
+  files.set('robots.txt', buildRobotsTxt(siteUrl));
   return files;
 }
 
