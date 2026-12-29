@@ -448,17 +448,24 @@ const PixelWashCore = (() => {
     const findings = [];
     for (const ch of webpChunks(b)) {
       const data = b.subarray(ch.dataStart, ch.dataEnd);
-      if (ch.type === 'EXIF') findings.push(...exifFindings(data, 'WebP EXIF'));
-      else if (ch.type === 'XMP ') findings.push(...xmpFindings(data));
+      if (ch.type === 'EXIF') {
+        const tiff = ascii(data, 0, 6) === 'Exif\0\0' ? data.subarray(6) : data;
+        findings.push(...exifFindings(tiff, 'WebP EXIF'));
+      } else if (ch.type === 'XMP ') {
+        findings.push(...xmpFindings(data));
+      } else if (ch.type === 'C2PA' || ch.type === 'JUMB') {
+        findings.push({ code: 'c2pa', detail: ch.type + ' JUMBF chunk (' + data.length + ' bytes)' });
+      }
     }
     return findings;
   }
 
+  const WEBP_DROP = new Set(['EXIF', 'XMP ', 'C2PA', 'JUMB']);
   function cleanWebp(b) {
     const removed = [];
     const kept = [];
     for (const ch of webpChunks(b)) {
-      if (ch.type === 'EXIF' || ch.type === 'XMP ') { removed.push(ch.type.trim() + ' chunk'); continue; }
+      if (WEBP_DROP.has(ch.type)) { removed.push(ch.type.trim() + ' chunk'); continue; }
       const copy = new Uint8Array(b.subarray(ch.start, ch.end));
       if (ch.type === 'VP8X' && copy.length >= 18) {
         copy[8] &= ~0x08; // clear EXIF flag
