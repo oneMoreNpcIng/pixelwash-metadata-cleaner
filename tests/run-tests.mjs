@@ -329,6 +329,94 @@ try {
   check('python zipfile validation ran', false, String(e).slice(0, 200));
 }
 
+// Filename sanitization & ZIP Slip regression tests
+check('sanitizeFilename strips POSIX traversal', Core.sanitizeFilename('../canary.png') === 'canary.png');
+check('sanitizeFilename strips Windows traversal', Core.sanitizeFilename('..\\canary-win.png') === 'canary-win.png');
+check('sanitizeFilename strips absolute path', Core.sanitizeFilename('/abs-canary.png') === 'abs-canary.png');
+check('sanitizeFilename strips Windows drive + dirs', Core.sanitizeFilename('C:\\evil\\canary.png') === 'canary.png');
+check('sanitizeFilename strips bare Windows drive prefix', Core.sanitizeFilename('C:canary.png') === 'canary.png');
+check('sanitizeFilename strips NUL and control chars', Core.sanitizeFilename('evil\x00\x1f\x7fname.png') === 'evilname.png');
+check('sanitizeFilename replaces remaining colons', Core.sanitizeFilename('photo:12:30.png') === 'photo_12_30.png');
+check('sanitizeFilename collapses internal double dots', Core.sanitizeFilename('foo..bar.png') === 'foo.bar.png');
+check('sanitizeFilename falls back on traversal-only/dot-only/empty',
+  Core.sanitizeFilename('../..') === 'image' &&
+  Core.sanitizeFilename('...') === 'image' &&
+  Core.sanitizeFilename('/') === 'image' &&
+  Core.sanitizeFilename('') === 'image' &&
+  Core.sanitizeFilename('..', 'file') === 'file');
+check('sanitizeFilename preserves normal Unicode names',
+  Core.sanitizeFilename('照片-cleaned.jpg') === '照片-cleaned.jpg' &&
+  Core.sanitizeFilename('a-cleaned.png') === 'a-cleaned.png');
+
+// Extract cleanedName from site/index.html and verify single-file & batch naming
+const cleanedNameMatch = html.match(/function cleanedName\(item\) \{[\s\S]*?\n\}/);
+check('cleanedName function extracted from site/index.html', Boolean(cleanedNameMatch));
+const cleanedName = new Function('PixelWashCore', cleanedNameMatch[0] + '; return cleanedName;')(Core);
+check('cleanedName sanitizes traversal paths',
+  cleanedName({ name: '../canary.png', report: { format: 'png' } }) === 'canary-cleaned.png' &&
+  cleanedName({ name: '..\\canary-win.png', report: { format: 'png' } }) === 'canary-win-cleaned.png' &&
+  cleanedName({ name: '/abs-canary.png', report: { format: 'png' } }) === 'abs-canary-cleaned.png' &&
+  cleanedName({ name: 'C:\\evil\\canary.png', report: { format: 'png' } }) === 'canary-cleaned.png');
+check('cleanedName falls back with format extension on traversal/dot-only/empty names',
+  cleanedName({ name: '../..', report: { format: 'png' } }) === 'image-cleaned.png' &&
+  cleanedName({ name: '...', report: { format: 'jpeg' } }) === 'image-cleaned.jpg' &&
+  cleanedName({ name: '/', report: { format: 'webp' } }) === 'image-cleaned.webp');
+check('cleanedName preserves normal Unicode names',
+  cleanedName({ name: '照片.jpg', report: { format: 'jpeg' } }) === '照片-cleaned.jpg');
+
+// makeZip must sanitize direct caller inputs and deduplicate colliding basenames
+const hostileInputs = [
+  '../canary.png',
+  '..\\canary-win.png',
+  '/abs-canary.png',
+  'C:\\evil\\canary.png',
+  'evil\x00name.png',
+  '../..',
+  '...',
+  'dir1/pic.png',
+  'dir2/pic.png',
+];
+const safeZip = Core.makeZip(hostileInputs.map((name) => ({ name, data: pc.bytes })));
+const cleanedZip = Core.makeZip(
+  ['../canary.png', '..\\canary-win.png', '/abs-canary.png'].map((n) => ({
+    name: cleanedName({ name: n, report: { format: 'png' } }),
+    data: pc.bytes,
+  }))
+);
+try {
+  const dir = mkdtempSync(join(tmpdir(), 'pixelwash-zipslip-'));
+  const safeZipPath = join(dir, 'safe.zip');
+  const cleanedZipPath = join(dir, 'cleaned.zip');
+  writeFileSync(safeZipPath, safeZip);
+  writeFileSync(cleanedZipPath, cleanedZip);
+  const pyCheck = 'import json,zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); print(json.dumps({"testzip": z.testzip(), "names": z.namelist()}))';
+  const safeRes = JSON.parse(execFileSync('python3', ['-c', pyCheck, safeZipPath], { encoding: 'utf8' }));
+  const cleanedRes = JSON.parse(execFileSync('python3', ['-c', pyCheck, cleanedZipPath], { encoding: 'utf8' }));
+  const isSafeEntry = (n) => n.length > 0 && !n.includes('..') && !/[\/\\:\x00-\x1f\x7f]/.test(n);
+
+  check('makeZip hostile inputs produce valid ZIP (testzip=None)', safeRes.testzip === null, JSON.stringify(safeRes));
+  check('makeZip hostile entries have no traversal, separators, colons, or control chars',
+    safeRes.names.length === hostileInputs.length && safeRes.names.every(isSafeEntry),
+    JSON.stringify(safeRes.names));
+  check('makeZip deduplicates colliding sanitized basenames',
+    new Set(safeRes.names).size === hostileInputs.length &&
+    safeRes.names.includes('pic.png') &&
+    safeRes.names.includes('pic (2).png') &&
+    safeRes.names.includes('file') &&
+    safeRes.names.includes('file (2)'),
+    JSON.stringify(safeRes.names));
+  check('cleanedName + makeZip entries are all flat and safe',
+    cleanedRes.testzip === null &&
+    cleanedRes.names.length === 3 &&
+    cleanedRes.names.every(isSafeEntry) &&
+    cleanedRes.names[0] === 'canary-cleaned.png' &&
+    cleanedRes.names[1] === 'canary-win-cleaned.png' &&
+    cleanedRes.names[2] === 'abs-canary-cleaned.png',
+    JSON.stringify(cleanedRes));
+} catch (e) {
+  check('python zipfile security validation ran', false, String(e).slice(0, 200));
+}
+
 /* ---------- degradation paths ---------- */
 console.log('Degradation');
 const gif = ascii('GIF89a' + '\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff!\xf9\x04\0\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;');
