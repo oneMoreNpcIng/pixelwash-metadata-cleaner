@@ -193,6 +193,94 @@ check('truncated JPEG ending in 0xFF bytes stops safely and degrades explicitly'
   Core._internals.jpegSegments(jpegTrailingFF).length === 0 &&
   jcTrailingFF.bytes === null && jcTrailingFF.degraded === 'jpeg');
 
+// Post-SOS pre-EOI metadata (COM + APP1 EXIF, including 0xFF fill bytes before marker)
+const jpegBeforeEoi = jpegOrig.subarray(0, jpegOrig.length - 2);
+const jpegEoi = jpegOrig.subarray(jpegOrig.length - 2);
+const jpegPostSos = Core.concat([
+  jpegBeforeEoi,
+  jpegSegment(0xfe, ascii('INERT_POST_SOS_COM_MARKER')),
+  new Uint8Array([0xff, 0xff]),
+  jpegSegment(0xe1, Core.concat([ascii('Exif\0\0'), tiff])),
+  jpegEoi,
+]);
+const jrPostSos = await Core.inspect(jpegPostSos);
+for (const code of ['comment', 'exif', 'gps', 'software', 'author']) {
+  check('post-SOS pre-EOI JPEG inspect finds ' + code, codes(jrPostSos).includes(code), codes(jrPostSos).join(','));
+}
+const jcPostSos = Core.clean(jpegPostSos);
+check('post-SOS pre-EOI JPEG clean strips metadata and restores original bytes exactly',
+  jcPostSos.bytes !== null && eq(jcPostSos.bytes, jpegOrig),
+  (jcPostSos.bytes ? jcPostSos.bytes.length : 'null') + ' vs ' + jpegOrig.length);
+check('post-SOS pre-EOI JPEG clean leaves no marker bytes and zero re-inspect findings',
+  jcPostSos.bytes !== null &&
+  !Buffer.from(jcPostSos.bytes).toString('latin1').includes('INERT_POST_SOS_COM_MARKER') &&
+  (await Core.inspect(jcPostSos.bytes)).findings.length === 0);
+
+// Multi-scan progressive JPEG with stuffed 0xFF 0x00, RST0..RST7 (including padded RST), and inter-scan + post-scan metadata
+const sosSegOrig = jpegOrigSegs.find((s) => s.sos);
+const jpegBeforeSos = jpegOrig.subarray(0, sosSegOrig.start);
+const sosHeaderOnly = jpegOrig.subarray(sosSegOrig.start, sosSegOrig.dataStart + (jpegOrig[sosSegOrig.start + 2] << 8 | jpegOrig[sosSegOrig.start + 3]) - 2);
+const scan1Entropy = new Uint8Array([0x12, 0xff, 0x00, 0x34, 0xff, 0xd0, 0x56, 0xff, 0xff, 0xd1, 0x78]);
+const scan2Entropy = new Uint8Array([0x9a, 0xff, 0x00, 0xbc, 0xff, 0xd7, 0xde]);
+const progressiveClean = Core.concat([
+  jpegBeforeSos,
+  sosHeaderOnly,
+  scan1Entropy,
+  sosHeaderOnly,
+  scan2Entropy,
+  jpegEoi,
+]);
+const progressiveDirty = Core.concat([
+  jpegBeforeSos,
+  sosHeaderOnly,
+  scan1Entropy,
+  jpegSegment(0xfe, ascii('INTER_SCAN_SECRET_COMMENT')),
+  jpegSegment(0xe1, Core.concat([ascii('Exif\0\0'), tiff])),
+  sosHeaderOnly,
+  scan2Entropy,
+  jpegSegment(0xeb, ascii('\0\0\0\x10jumbc2pa-post-scan')),
+  jpegEoi,
+]);
+const jrProg = await Core.inspect(progressiveDirty);
+for (const code of ['comment', 'exif', 'gps', 'software', 'author', 'c2pa']) {
+  check('multi-scan progressive JPEG inspect finds ' + code, codes(jrProg).includes(code), codes(jrProg).join(','));
+}
+const jcProg = Core.clean(progressiveDirty);
+check('multi-scan progressive JPEG clean strips inter-scan and post-scan metadata losslessly',
+  jcProg.bytes !== null && eq(jcProg.bytes, progressiveClean),
+  (jcProg.bytes ? jcProg.bytes.length : 'null') + ' vs ' + progressiveClean.length);
+check('multi-scan progressive JPEG clean leaves zero re-inspect findings',
+  jcProg.bytes !== null && (await Core.inspect(jcProg.bytes)).findings.length === 0);
+
+// Post-EOI trailing metadata (APP1 EXIF block appended after EOI)
+const jpegPostEoi = Core.concat([
+  jpegOrig,
+  jpegSegment(0xe1, Core.concat([ascii('Exif\0\0'), ascii('INERT_POST_EOI_EXIF_MARKER')])),
+]);
+const jrPostEoi = await Core.inspect(jpegPostEoi);
+check('post-EOI trailing bytes JPEG inspect reports trailing finding',
+  codes(jrPostEoi).includes('trailing'), codes(jrPostEoi).join(','));
+const jcPostEoi = Core.clean(jpegPostEoi);
+check('post-EOI trailing bytes JPEG clean drops trailing bytes and restores original bytes exactly',
+  jcPostEoi.bytes !== null && eq(jcPostEoi.bytes, jpegOrig),
+  (jcPostEoi.bytes ? jcPostEoi.bytes.length : 'null') + ' vs ' + jpegOrig.length);
+check('post-EOI trailing bytes JPEG clean leaves no marker bytes and zero re-inspect findings',
+  jcPostEoi.bytes !== null &&
+  !Buffer.from(jcPostEoi.bytes).toString('latin1').includes('INERT_POST_EOI_EXIF_MARKER') &&
+  (await Core.inspect(jcPostEoi.bytes)).findings.length === 0);
+
+// Truncated JPEG missing EOI (mid-scan and truncated SOS header) must stop safely and degrade explicitly
+const jpegMissingEoi = jpegOrig.subarray(0, jpegOrig.length - 2);
+const jcMissingEoi = Core.clean(jpegMissingEoi);
+check('truncated JPEG missing EOI degrades explicitly without infinite loop',
+  jcMissingEoi.bytes === null && jcMissingEoi.degraded === 'jpeg' && jcMissingEoi.removed.length === 0,
+  JSON.stringify(jcMissingEoi));
+const jpegTruncSosHdr = Core.concat([jpegBeforeSos, new Uint8Array([0xff, 0xda, 0x00, 0x0c, 0x01])]);
+const jcTruncSosHdr = Core.clean(jpegTruncSosHdr);
+check('truncated JPEG with incomplete SOS header degrades explicitly',
+  jcTruncSosHdr.bytes === null && jcTruncSosHdr.degraded === 'jpeg',
+  JSON.stringify(jcTruncSosHdr));
+
 /* ---------- PNG ---------- */
 console.log('PNG');
 const pngOrig = b64('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=='); // 1x1 red, CRCs verified
@@ -906,14 +994,14 @@ check('all 12 I18N locales list GIF in dropHint and statusUnsupported',
 check('all 12 I18N locales define statusDegraded',
   expectedLocales.every((loc) => I18N[loc] && typeof I18N[loc].statusDegraded === 'string' && I18N[loc].statusDegraded.includes('{fmt}')),
   expectedLocales.filter((loc) => !I18N[loc] || !I18N[loc].statusDegraded).join(','));
-check('all 12 I18N locales define f_icc and statusReadOnly without English fallback',
+check('all 12 I18N locales define f_icc, f_trailing, and statusReadOnly without English fallback',
   expectedLocales.every((loc) => {
     const entry = I18N[loc];
-    if (!entry || !entry.f_icc || !entry.statusReadOnly || !entry.statusReadOnly.includes('{n}')) return false;
-    if (loc !== 'en' && (entry.f_icc === I18N.en.f_icc || entry.statusReadOnly === I18N.en.statusReadOnly)) return false;
+    if (!entry || !entry.f_icc || !entry.f_trailing || !entry.statusReadOnly || !entry.statusReadOnly.includes('{n}')) return false;
+    if (loc !== 'en' && (entry.f_icc === I18N.en.f_icc || entry.f_trailing === I18N.en.f_trailing || entry.statusReadOnly === I18N.en.statusReadOnly)) return false;
     return true;
   }),
-  expectedLocales.filter((loc) => !I18N[loc] || !I18N[loc].f_icc || !I18N[loc].statusReadOnly).join(','));
+  expectedLocales.filter((loc) => !I18N[loc] || !I18N[loc].f_icc || !I18N[loc].f_trailing || !I18N[loc].statusReadOnly).join(','));
 
 /* ---------- preview blob URL restrictions ---------- */
 console.log('Preview security');
