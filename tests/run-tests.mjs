@@ -413,6 +413,57 @@ check('multi C2PA/JUMB WebP clean preserves RIFF size and trailing VP8L lossless
 check('multi C2PA/JUMB WebP re-inspect after clean: zero findings',
   (await Core.inspect(wc3.bytes)).findings.length === 0);
 
+// XMP dc:creator linear-time parsing & ReDoS regression tests
+const buildWebpWithXmp = (xmpStr) => {
+  const flags = new Uint8Array(10);
+  flags[0] = 0x04; // XMP flag
+  return buildWebp([
+    webpChunk('VP8X', flags),
+    webpChunk('XMP ', ascii(xmpStr)),
+    vp8lChunk,
+  ]);
+};
+const redosPayload = '<dc:creator><rdf:li><'.repeat(16000);
+const webpRedos = buildWebpWithXmp(redosPayload);
+const t0 = performance.now();
+const wrRedos = await Core.inspect(webpRedos);
+const dtRedos = performance.now() - t0;
+check('crafted WebP XMP ReDoS payload finishes in < 100 ms (' + dtRedos.toFixed(2) + ' ms)',
+  dtRedos < 100, dtRedos.toFixed(2) + ' ms');
+check('crafted WebP XMP ReDoS payload reports full XMP byte length in xmp finding',
+  wrRedos.findings.some((f) => f.code === 'xmp' && f.detail.includes(redosPayload.length + ' bytes')),
+  JSON.stringify(wrRedos.findings));
+check('crafted WebP XMP ReDoS payload still cleans full XMP chunk losslessly',
+  (await Core.inspect(Core.clean(webpRedos).bytes)).findings.length === 0);
+
+const webpRedosClosed = buildWebpWithXmp(redosPayload + '</dc:creator>');
+const t1 = performance.now();
+await Core.inspect(webpRedosClosed);
+const dtRedosClosed = performance.now() - t1;
+check('crafted WebP XMP ReDoS payload with closing tag finishes in < 100 ms (' + dtRedosClosed.toFixed(2) + ' ms)',
+  dtRedosClosed < 100, dtRedosClosed.toFixed(2) + ' ms');
+
+const wrAuthorValid = await Core.inspect(buildWebpWithXmp(
+  '<x:xmpmeta><rdf:RDF><rdf:Description><dc:creator><rdf:Seq><rdf:li>Alice</rdf:li></rdf:Seq></dc:creator></rdf:Description></rdf:RDF></x:xmpmeta>'
+));
+check('valid XMP dc:creator reports author Alice',
+  wrAuthorValid.findings.some((f) => f.code === 'author' && f.detail === 'Alice'),
+  JSON.stringify(wrAuthorValid.findings));
+
+const wrAuthorAttr = await Core.inspect(buildWebpWithXmp(
+  '<dc:creator\n xml:lang="x-default"><rdf:Seq><rdf:li></rdf:li><rdf:li/><rdf:li>  </rdf:li><rdf:li xml:lang="x-default">  Bob Smith  </rdf:li></rdf:Seq></dc:creator>'
+));
+check('XMP dc:creator with attributes, whitespace, and empty rdf:li skips to populated author',
+  wrAuthorAttr.findings.some((f) => f.code === 'author' && f.detail === 'Bob Smith'),
+  JSON.stringify(wrAuthorAttr.findings));
+
+const wrAuthorUnclosed = await Core.inspect(buildWebpWithXmp(
+  '<dc:creator><rdf:Seq><rdf:li>Dana</rdf:li>'
+));
+check('XMP dc:creator with missing closing tag still extracts author Dana',
+  wrAuthorUnclosed.findings.some((f) => f.code === 'author' && f.detail === 'Dana'),
+  JSON.stringify(wrAuthorUnclosed.findings));
+
 /* ---------- GIF ---------- */
 console.log('GIF');
 function gifSubBlocks(data) {
