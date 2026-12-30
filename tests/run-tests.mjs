@@ -201,6 +201,51 @@ check('truncated APP11 payload (< 8 bytes) handled safely without throwing',
   jcApp11Short.bytes !== null &&
   eq(jcApp11Short.bytes, jpegApp11Short));
 
+// JPEG APPn allowlist: strip non-allowlisted APPn (APP12 Ducky, non-ICC APP2 MPF/FPXR/short, APP3 Meta, APP7)
+// while preserving APP0 (JFIF), APP2 (ICC_PROFILE\0), APP14 (Adobe), and pixel scan byte-identically
+const app2IccSeg = jpegSegment(0xe2, ascii('ICC_PROFILE\0\x01\x01FAKE_ICC_PROFILE_BYTES'));
+const app14AdobeSeg = jpegSegment(0xee, ascii('Adobe\x00\x64\x00\x00\x00\x00\x00'));
+const appnDirtyMarkers = [
+  { name: 'APP12 Ducky', marker: 0xec, payload: 'Ducky\0\0\x01\0\x04\0\0\0\x50COPYRIGHT_MARKER', canary: 'COPYRIGHT_MARKER' },
+  { name: 'APP2 MPF', marker: 0xe2, payload: 'MPF\0II*\0\x08\0\0\0MPF_MARKER', canary: 'MPF_MARKER' },
+  { name: 'APP2 FPXR', marker: 0xe2, payload: 'FPXR\0\x00FPXR_MARKER', canary: 'FPXR_MARKER' },
+  { name: 'APP2 metadata', marker: 0xe2, payload: 'SHORT', canary: 'SHORT' },
+  { name: 'APP3 Meta', marker: 0xe3, payload: 'Meta\0\0META_MARKER', canary: 'META_MARKER' },
+  { name: 'APP7 metadata', marker: 0xe7, payload: 'CUSTOM_APP7_MARKER', canary: 'CUSTOM_APP7_MARKER' },
+];
+const jpegAppnExpected = Core.concat([
+  jpegOrig.subarray(0, 2),
+  app2IccSeg,
+  app14AdobeSeg,
+  jpegOrig.subarray(2),
+]);
+const jpegAppnDirty = Core.concat([
+  jpegOrig.subarray(0, 2),
+  app2IccSeg,
+  ...appnDirtyMarkers.map((m) => jpegSegment(m.marker, ascii(m.payload))),
+  app14AdobeSeg,
+  jpegOrig.subarray(2),
+]);
+const jrAppnBefore = await Core.inspect(jpegAppnDirty);
+check('JPEG APPn allowlist inspect detects all non-allowlisted APPn segments and ignores ICC/Adobe/JFIF',
+  jrAppnBefore.findings.length === appnDirtyMarkers.length &&
+  jrAppnBefore.findings.every((f) => f.code === 'app'),
+  JSON.stringify(jrAppnBefore.findings));
+const jcAppn = Core.clean(jpegAppnDirty);
+const cleanedAppnStr = jcAppn.bytes ? Buffer.from(jcAppn.bytes).toString('latin1') : '';
+check('JPEG APPn allowlist clean strips non-allowlisted APPn and preserves ICC/Adobe/JFIF/scan byte-identically',
+  jcAppn.bytes !== null &&
+  eq(jcAppn.bytes, jpegAppnExpected) &&
+  appnDirtyMarkers.every((m) => !cleanedAppnStr.includes(m.canary)) &&
+  cleanedAppnStr.includes('ICC_PROFILE\0\x01\x01FAKE_ICC_PROFILE_BYTES') &&
+  cleanedAppnStr.includes('Adobe\x00\x64'),
+  (jcAppn.bytes ? jcAppn.bytes.length : 'null') + ' vs ' + jpegAppnExpected.length);
+check('JPEG APPn allowlist clean records descriptive removed labels',
+  appnDirtyMarkers.every((m) => jcAppn.removed.includes(m.name)),
+  jcAppn.removed.join(', '));
+check('JPEG APPn allowlist re-inspect after clean: zero findings',
+  jcAppn.bytes !== null && (await Core.inspect(jcAppn.bytes)).findings.length === 0);
+
 // JPEG with single 0xFF fill byte before metadata and non-metadata markers
 const jpegOrigSegs = Core._internals.jpegSegments(jpegOrig);
 const jpegFirstSeg = jpegOrigSegs[0];
@@ -1176,14 +1221,14 @@ check('all 12 I18N locales list GIF in dropHint and statusUnsupported',
 check('all 12 I18N locales define statusDegraded',
   expectedLocales.every((loc) => I18N[loc] && typeof I18N[loc].statusDegraded === 'string' && I18N[loc].statusDegraded.includes('{fmt}')),
   expectedLocales.filter((loc) => !I18N[loc] || !I18N[loc].statusDegraded).join(','));
-check('all 12 I18N locales define f_icc, f_trailing, and statusReadOnly without English fallback',
+check('all 12 I18N locales define f_icc, f_trailing, f_app, and statusReadOnly without English fallback',
   expectedLocales.every((loc) => {
     const entry = I18N[loc];
-    if (!entry || !entry.f_icc || !entry.f_trailing || !entry.statusReadOnly || !entry.statusReadOnly.includes('{n}')) return false;
-    if (loc !== 'en' && (entry.f_icc === I18N.en.f_icc || entry.f_trailing === I18N.en.f_trailing || entry.statusReadOnly === I18N.en.statusReadOnly)) return false;
+    if (!entry || !entry.f_icc || !entry.f_trailing || !entry.f_app || !entry.statusReadOnly || !entry.statusReadOnly.includes('{n}')) return false;
+    if (loc !== 'en' && (entry.f_icc === I18N.en.f_icc || entry.f_trailing === I18N.en.f_trailing || entry.f_app === I18N.en.f_app || entry.statusReadOnly === I18N.en.statusReadOnly)) return false;
     return true;
   }),
-  expectedLocales.filter((loc) => !I18N[loc] || !I18N[loc].f_icc || !I18N[loc].f_trailing || !I18N[loc].statusReadOnly).join(','));
+  expectedLocales.filter((loc) => !I18N[loc] || !I18N[loc].f_icc || !I18N[loc].f_trailing || !I18N[loc].f_app || !I18N[loc].statusReadOnly).join(','));
 
 /* ---------- preview blob URL restrictions ---------- */
 console.log('Preview security');
