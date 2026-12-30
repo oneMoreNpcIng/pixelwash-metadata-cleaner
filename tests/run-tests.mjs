@@ -1137,6 +1137,100 @@ check('TIFF inspect is read-only (supported: false) and reports exif, gps, softw
 const tc = Core.clean(tiff);
 check('TIFF clean refuses explicitly (bytes: null, degraded: tiff)', tc.bytes === null && tc.degraded === 'tiff');
 
+// TIFF 0x02bc XMP deduplication & scan cap regression tests
+const tiffXmpDos = (() => {
+  const entryCount = 5000;
+  const payloadOff = 8 + 2 + entryCount * 12 + 4; // 60014
+  const payloadLen = 256 * 1024;                  // 262144
+  const buf = new Uint8Array(payloadOff + payloadLen); // 322158 bytes
+  const dv = new DataView(buf.buffer);
+  buf[0] = 0x49; buf[1] = 0x49; dv.setUint16(2, 42, true); dv.setUint32(4, 8, true);
+  dv.setUint16(8, entryCount, true);
+  for (let i = 0; i < entryCount; i++) {
+    const e = 10 + i * 12;
+    dv.setUint16(e, 0x02bc, true); dv.setUint16(e + 2, 1, true);
+    dv.setUint32(e + 4, payloadLen, true); dv.setUint32(e + 8, payloadOff, true);
+  }
+  buf.fill(0x20, payloadOff);
+  buf.set(ascii(pngXmpStr), payloadOff);
+  return buf;
+})();
+const tTiffXmp0 = performance.now();
+const trXmpDos = await Core.inspect(tiffXmpDos);
+const dtTiffXmp = performance.now() - tTiffXmp0;
+const xmpDosCount = trXmpDos.findings.filter((f) => f.code === 'xmp').length;
+check('TIFF with 5000 repeated 0x02bc XMP tags finishes in < 50 ms (' + dtTiffXmp.toFixed(2) + ' ms)',
+  dtTiffXmp < 50, dtTiffXmp.toFixed(2) + ' ms');
+check('TIFF with 5000 repeated 0x02bc XMP tags deduplicates to 1 xmp finding and <= 10 total findings',
+  xmpDosCount === 1 && trXmpDos.findings.length <= 10 &&
+  ['exif', 'xmp', 'software', 'author', 'c2pa'].every((c) => codes(trXmpDos).includes(c)),
+  JSON.stringify({ xmpDosCount, total: trXmpDos.findings.length, codes: codes(trXmpDos) }));
+
+// Overlapping non-identical 0x02bc ranges are bounded by the per-TIFF XMP byte budget
+const tiffXmpOverlap = (() => {
+  const entryCount = 500;
+  const payloadOff = 8 + 2 + entryCount * 12 + 4;
+  const payloadLen = 256 * 1024;
+  const buf = new Uint8Array(payloadOff + payloadLen);
+  const dv = new DataView(buf.buffer);
+  buf[0] = 0x49; buf[1] = 0x49; dv.setUint16(2, 42, true); dv.setUint32(4, 8, true);
+  dv.setUint16(8, entryCount, true);
+  for (let i = 0; i < entryCount; i++) {
+    const e = 10 + i * 12;
+    dv.setUint16(e, 0x02bc, true); dv.setUint16(e + 2, 1, true);
+    dv.setUint32(e + 4, payloadLen - i, true); dv.setUint32(e + 8, payloadOff + i, true);
+  }
+  buf.fill(0x20, payloadOff);
+  buf.set(ascii(pngXmpStr), payloadOff);
+  return buf;
+})();
+const tTiffOverlap0 = performance.now();
+const trXmpOverlap = await Core.inspect(tiffXmpOverlap);
+const dtTiffOverlap = performance.now() - tTiffOverlap0;
+const xmpOverlapCount = trXmpOverlap.findings.filter((f) => f.code === 'xmp').length;
+check('TIFF with 500 overlapping distinct 0x02bc XMP ranges finishes in < 50 ms (' + dtTiffOverlap.toFixed(2) + ' ms)',
+  dtTiffOverlap < 50, dtTiffOverlap.toFixed(2) + ' ms');
+check('TIFF with 500 overlapping distinct 0x02bc XMP ranges is capped by byte budget (<= 2 packets)',
+  xmpOverlapCount >= 1 && xmpOverlapCount <= 2 && trXmpOverlap.findings.length <= 10,
+  JSON.stringify({ xmpOverlapCount, total: trXmpOverlap.findings.length }));
+
+// Many distinct small 0x02bc packets are capped by packet count, and zero-length/OOB entries are skipped safely
+const tiffXmpEdge = (() => {
+  const validXmp = ascii(pngXmpStr);
+  const tinyXmp = ascii('<x:xmpmeta/>');
+  // 2 invalid (zero-length, OOB) + 1 valid + 10 distinct tiny XMP packets
+  const totalEntries = 13;
+  const dataStart = 8 + 2 + totalEntries * 12 + 4;
+  const buf = new Uint8Array(dataStart + validXmp.length + 10 * tinyXmp.length);
+  const dv = new DataView(buf.buffer);
+  buf[0] = 0x49; buf[1] = 0x49; dv.setUint16(2, 42, true); dv.setUint32(4, 8, true);
+  dv.setUint16(8, totalEntries, true);
+  const setEntry = (idx, len, off) => {
+    const e = 10 + idx * 12;
+    dv.setUint16(e, 0x02bc, true); dv.setUint16(e + 2, 1, true);
+    dv.setUint32(e + 4, len, true); dv.setUint32(e + 8, off, true);
+  };
+  setEntry(0, 0, dataStart);                   // zero-length -> skipped
+  setEntry(1, 100, buf.length + 50);           // out-of-bounds -> skipped
+  buf.set(validXmp, dataStart);
+  setEntry(2, validXmp.length, dataStart);     // valid packet #1
+  let off = dataStart + validXmp.length;
+  for (let i = 0; i < 10; i++) {
+    buf.set(tinyXmp, off);
+    setEntry(3 + i, tinyXmp.length, off);
+    off += tinyXmp.length;
+  }
+  return buf;
+})();
+const trXmpEdge = await Core.inspect(tiffXmpEdge);
+const xmpEdgeCount = trXmpEdge.findings.filter((f) => f.code === 'xmp').length;
+check('TIFF skips zero-length/OOB 0x02bc entries and caps distinct XMP packets at 4',
+  xmpEdgeCount === 4 &&
+  trXmpEdge.findings.some((f) => f.code === 'software' && f.detail.includes('Photoshop 25.0')) &&
+  trXmpEdge.findings.some((f) => f.code === 'author' && f.detail.includes('Alice Smith')) &&
+  codes(trXmpEdge).includes('c2pa'),
+  JSON.stringify({ xmpEdgeCount, findings: trXmpEdge.findings }));
+
 // Read-only BMP inspection & explicit refusal on clean
 const brEmb = await Core.inspect(bmpV5Embedded);
 check('BMP V5 embedded ICC inspect is read-only and reports icc profile',
