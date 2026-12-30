@@ -469,6 +469,103 @@ check('oversized zlib stream hits safety cap and falls back to compressed placeh
   prBomb.findings.some((f) => f.code === 'sd' && f.detail.includes('(compressed text,')),
   JSON.stringify(prBomb.findings));
 
+// Cyclic & DAG 0x8769 Exif IFD pointer DoS regression tests
+const cyclicTiff = (() => {
+  const n = 90;
+  const buf = new Uint8Array(8 + 2 + n * 12 + 4);
+  const dv = new DataView(buf.buffer);
+  buf[0] = 0x49; buf[1] = 0x49; dv.setUint16(2, 42, true); dv.setUint32(4, 8, true);
+  dv.setUint16(8, n, true);
+  for (let i = 0; i < n; i++) {
+    const o = 10 + i * 12;
+    dv.setUint16(o, 0x8769, true); dv.setUint16(o + 2, 4, true);
+    dv.setUint32(o + 4, 1, true); dv.setUint32(o + 8, 8, true);
+  }
+  return buf;
+})();
+const pngCyclicExif = Core.concat([
+  pngOrig.subarray(0, ihdrEnd),
+  pngChunk('eXIf', cyclicTiff),
+  pngOrig.subarray(ihdrEnd),
+]);
+const tCyclic0 = performance.now();
+const prCyclic = await Core.inspect(pngCyclicExif);
+const dtCyclic = performance.now() - tCyclic0;
+check('cyclic 90x 0x8769 EXIF PNG finishes in < 50 ms (' + dtCyclic.toFixed(2) + ' ms)',
+  dtCyclic < 50, dtCyclic.toFixed(2) + ' ms');
+check('cyclic 90x 0x8769 EXIF PNG reports exif finding',
+  codes(prCyclic).includes('exif'), JSON.stringify(prCyclic.findings));
+
+// DAG fan-out: IFD0 has 50x 0x8769 pointers to sub-IFD1, which has 50x 0x8769 pointers to sub-IFD2 with DateTimeOriginal
+const dagTiff = (() => {
+  const fanout = 50;
+  const ifd0Off = 8;
+  const ifd0Len = 2 + fanout * 12 + 4;
+  const ifd1Off = ifd0Off + ifd0Len;
+  const ifd1Len = 2 + fanout * 12 + 4;
+  const ifd2Off = ifd1Off + ifd1Len;
+  const ifd2Len = 2 + 1 * 12 + 4;
+  const dtStr = '2026:01:02 03:04:05\0';
+  const strOff = ifd2Off + ifd2Len;
+  const buf = new Uint8Array(strOff + dtStr.length);
+  const dv = new DataView(buf.buffer);
+  buf[0] = 0x49; buf[1] = 0x49; dv.setUint16(2, 42, true); dv.setUint32(4, ifd0Off, true);
+  dv.setUint16(ifd0Off, fanout, true);
+  for (let i = 0; i < fanout; i++) {
+    const o = ifd0Off + 2 + i * 12;
+    dv.setUint16(o, 0x8769, true); dv.setUint16(o + 2, 4, true);
+    dv.setUint32(o + 4, 1, true); dv.setUint32(o + 8, ifd1Off, true);
+  }
+  dv.setUint16(ifd1Off, fanout, true);
+  for (let i = 0; i < fanout; i++) {
+    const o = ifd1Off + 2 + i * 12;
+    dv.setUint16(o, 0x8769, true); dv.setUint16(o + 2, 4, true);
+    dv.setUint32(o + 4, 1, true); dv.setUint32(o + 8, ifd2Off, true);
+  }
+  dv.setUint16(ifd2Off, 1, true);
+  dv.setUint16(ifd2Off + 2, 0x9003, true); // DateTimeOriginal
+  dv.setUint16(ifd2Off + 4, 2, true);      // ASCII
+  dv.setUint32(ifd2Off + 6, dtStr.length, true);
+  dv.setUint32(ifd2Off + 10, strOff, true);
+  buf.set(ascii(dtStr), strOff);
+  return buf;
+})();
+const jpegDagExif = Core.concat([
+  jpegOrig.subarray(0, 2),
+  jpegSegment(0xe1, Core.concat([ascii('Exif\0\0'), dagTiff])),
+  jpegOrig.subarray(2),
+]);
+const tDag0 = performance.now();
+const jrDag = await Core.inspect(jpegDagExif);
+const dtDag = performance.now() - tDag0;
+check('DAG fan-out 0x8769 EXIF JPEG finishes in < 50 ms (' + dtDag.toFixed(2) + ' ms)',
+  dtDag < 50, dtDag.toFixed(2) + ' ms');
+check('DAG fan-out 0x8769 EXIF JPEG extracts sub-IFD DateTimeOriginal once',
+  jrDag.findings.some((f) => f.code === 'exif' && f.detail.includes('2026:01:02 03:04:05')),
+  JSON.stringify(jrDag.findings));
+
+// Out-of-bounds IFD offset and oversized entry count exit cleanly without throwing
+const oobTiff = new Uint8Array([0x49, 0x49, 42, 0, 0xff, 0xff, 0xff, 0x7f]);
+const oobParsed = Core._internals.parseTiff(oobTiff);
+check('out-of-bounds TIFF IFD offset exits cleanly without throwing',
+  oobParsed.hasGps === false && oobParsed.gpsEntries === 0);
+
+const hugeCountTiff = (() => {
+  const n = 2000;
+  const buf = new Uint8Array(8 + 2 + n * 12 + 4);
+  const dv = new DataView(buf.buffer);
+  buf[0] = 0x49; buf[1] = 0x49; dv.setUint16(2, 42, true); dv.setUint32(4, 8, true);
+  dv.setUint16(8, n, true);
+  // Put a GPS pointer after the 1024-entry cap to verify traversal stops at the cap
+  const late = 10 + 1500 * 12;
+  dv.setUint16(late, 0x8825, true); dv.setUint16(late + 2, 4, true);
+  dv.setUint32(late + 4, 1, true); dv.setUint32(late + 8, 8, true);
+  return buf;
+})();
+const hugeParsed = Core._internals.parseTiff(hugeCountTiff);
+check('parseTiff stops once total entry cap (1024) is reached',
+  hugeParsed.hasGps === false, JSON.stringify(hugeParsed));
+
 /* ---------- WebP (synthetic extended file) ---------- */
 console.log('WebP');
 const vp8xData = new Uint8Array(10);
