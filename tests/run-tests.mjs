@@ -116,6 +116,91 @@ check('clean restores original bytes exactly (lossless)', eq(jc.bytes, jpegOrig)
 check('removed list covers APP1/APP13/COM/APP11', jc.removed.length === 5, jc.removed.join(','));
 check('re-inspect after clean: zero findings', (await Core.inspect(jc.bytes)).findings.length === 0);
 
+// Multi-segment JPEG XT APP11 JUMBF correlation (En=1 Z=1,2 stripped; unrelated En=2 preserved)
+const markerZ2 = 'INERT_CONTINUATION_PAYLOAD_Z2';
+const app11Seg1 = jpegSegment(0xeb, ascii('JP\x00\x01\x00\x00\x00\x01\x00\x00\x00\x30jumbc2pa-manifest-part1'));
+const app11Seg2 = jpegSegment(0xeb, ascii('JP\x00\x01\x00\x00\x00\x02' + markerZ2));
+const app11Unrelated = jpegSegment(0xeb, ascii('JP\x00\x02\x00\x00\x00\x01\x00\x00\x00\x18hdrmHDR-GAIN-MAP'));
+const jpegApp11Expected = Core.concat([
+  jpegOrig.subarray(0, 2),
+  app11Unrelated,
+  jpegOrig.subarray(2),
+]);
+const jpegApp11Dirty = Core.concat([
+  jpegOrig.subarray(0, 2),
+  app11Seg1,
+  app11Unrelated,
+  app11Seg2,
+  jpegOrig.subarray(2),
+]);
+const jrApp11 = await Core.inspect(jpegApp11Dirty);
+check('multi-segment APP11 JUMBF inspect reports both Z=1 and Z=2 as c2pa (ignores unrelated En=2)',
+  jrApp11.findings.filter((f) => f.code === 'c2pa').length === 2 && jrApp11.findings.length === 2,
+  JSON.stringify(jrApp11.findings));
+const jcApp11 = Core.clean(jpegApp11Dirty);
+check('multi-segment APP11 JUMBF clean strips both segments and preserves unrelated En=2 losslessly',
+  jcApp11.bytes !== null &&
+  eq(jcApp11.bytes, jpegApp11Expected) &&
+  jcApp11.removed.length === 2 &&
+  !Buffer.from(jcApp11.bytes).toString('latin1').includes(markerZ2) &&
+  Buffer.from(jcApp11.bytes).toString('latin1').includes('HDR-GAIN-MAP'),
+  (jcApp11.bytes ? jcApp11.bytes.length : 'null') + ' vs ' + jpegApp11Expected.length);
+check('multi-segment APP11 JUMBF re-inspect after clean: zero findings',
+  jcApp11.bytes !== null && (await Core.inspect(jcApp11.bytes)).findings.length === 0);
+
+// Out-of-order multi-segment APP11 JUMBF (Z=2 before Z=1)
+const jpegApp11OutOfOrder = Core.concat([
+  jpegOrig.subarray(0, 2),
+  app11Seg2,
+  app11Unrelated,
+  app11Seg1,
+  jpegOrig.subarray(2),
+]);
+const jrApp11Ooo = await Core.inspect(jpegApp11OutOfOrder);
+check('out-of-order APP11 JUMBF (Z=2 before Z=1) inspect reports both segments',
+  jrApp11Ooo.findings.filter((f) => f.code === 'c2pa').length === 2,
+  JSON.stringify(jrApp11Ooo.findings));
+const jcApp11Ooo = Core.clean(jpegApp11OutOfOrder);
+check('out-of-order APP11 JUMBF clean strips both segments and preserves unrelated En=2',
+  jcApp11Ooo.bytes !== null &&
+  eq(jcApp11Ooo.bytes, jpegApp11Expected) &&
+  !Buffer.from(jcApp11Ooo.bytes).toString('latin1').includes(markerZ2) &&
+  (await Core.inspect(jcApp11Ooo.bytes)).findings.length === 0);
+
+// Split TBox across APP11 packets (LBox + 'ju' in Z=1, 'mb' + payload in Z=2)
+const app11Split1 = jpegSegment(0xeb, ascii('JP\x00\x03\x00\x00\x00\x01\x00\x00\x00\x20ju'));
+const app11Split2 = jpegSegment(0xeb, ascii('JP\x00\x03\x00\x00\x00\x02mbSPLIT_TBOX_PAYLOAD'));
+const jpegApp11Split = Core.concat([
+  jpegOrig.subarray(0, 2),
+  app11Split2,
+  app11Split1,
+  jpegOrig.subarray(2),
+]);
+const jrApp11Split = await Core.inspect(jpegApp11Split);
+check('split TBox APP11 JUMBF inspect detects reassembled jumb box type across packets',
+  jrApp11Split.findings.filter((f) => f.code === 'c2pa').length === 2,
+  JSON.stringify(jrApp11Split.findings));
+const jcApp11Split = Core.clean(jpegApp11Split);
+check('split TBox APP11 JUMBF clean strips both packets and restores original bytes',
+  jcApp11Split.bytes !== null &&
+  eq(jcApp11Split.bytes, jpegOrig) &&
+  !Buffer.from(jcApp11Split.bytes).toString('latin1').includes('SPLIT_TBOX_PAYLOAD') &&
+  (await Core.inspect(jcApp11Split.bytes)).findings.length === 0);
+
+// Truncated/malformed APP11 payload shorter than 8 bytes handled safely without throwing
+const app11Short = jpegSegment(0xeb, ascii('JP\x00\x01'));
+const jpegApp11Short = Core.concat([
+  jpegOrig.subarray(0, 2),
+  app11Short,
+  jpegOrig.subarray(2),
+]);
+const jrApp11Short = await Core.inspect(jpegApp11Short);
+const jcApp11Short = Core.clean(jpegApp11Short);
+check('truncated APP11 payload (< 8 bytes) handled safely without throwing',
+  jrApp11Short.findings.length === 0 &&
+  jcApp11Short.bytes !== null &&
+  eq(jcApp11Short.bytes, jpegApp11Short));
+
 // JPEG with single 0xFF fill byte before metadata and non-metadata markers
 const jpegOrigSegs = Core._internals.jpegSegments(jpegOrig);
 const jpegFirstSeg = jpegOrigSegs[0];
