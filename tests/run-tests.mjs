@@ -514,6 +514,33 @@ check('oversized zlib stream hits safety cap and falls back to compressed placeh
   prBomb.findings.some((f) => f.code === 'sd' && f.detail.includes('(compressed text,')),
   JSON.stringify(prBomb.findings));
 
+// Post-IEND trailing data in PNG
+const pngTrailingMarker = ascii('INERT_POST_IEND_TRAILING_MARKER');
+const pngPostIend = Core.concat([pngOrig, pngTrailingMarker]);
+const prPostIend = await Core.inspect(pngPostIend);
+check('post-IEND trailing bytes PNG inspect reports trailing finding',
+  prPostIend.findings.some((f) => f.code === 'trailing' && f.detail === 'Trailing data after IEND (' + pngTrailingMarker.length + ' bytes)'),
+  JSON.stringify(prPostIend.findings));
+const pcPostIend = Core.clean(pngPostIend);
+check('post-IEND trailing bytes PNG clean drops trailing bytes and restores original bytes exactly',
+  pcPostIend.bytes !== null && eq(pcPostIend.bytes, pngOrig),
+  (pcPostIend.bytes ? pcPostIend.bytes.length : 'null') + ' vs ' + pngOrig.length);
+check('post-IEND trailing bytes PNG clean logs trailing removal entry',
+  pcPostIend.removed.length === 1 &&
+  pcPostIend.removed[0] === 'Trailing data after IEND (' + pngTrailingMarker.length + ' bytes)',
+  JSON.stringify(pcPostIend.removed));
+check('post-IEND trailing bytes PNG clean leaves no marker bytes and zero re-inspect findings',
+  pcPostIend.bytes !== null &&
+  !Buffer.from(pcPostIend.bytes).toString('latin1').includes('INERT_POST_IEND_TRAILING_MARKER') &&
+  (await Core.inspect(pcPostIend.bytes)).findings.length === 0);
+
+// Truncated PNG without IEND must not falsely report trailing data
+const pngTruncatedNoIend = pngOrig.subarray(0, pngOrig.length - 12);
+const prTruncatedNoIend = await Core.inspect(pngTruncatedNoIend);
+check('truncated PNG without IEND does not falsely emit trailing finding',
+  !codes(prTruncatedNoIend).includes('trailing'),
+  JSON.stringify(prTruncatedNoIend.findings));
+
 // Cyclic & DAG 0x8769 Exif IFD pointer DoS regression tests
 const cyclicTiff = (() => {
   const n = 90;
@@ -932,8 +959,30 @@ check('already-clean GIF: zero findings, bytes identical',
   Core.clean(gifAnimOrig).removed.length === 0 &&
   eq(Core.clean(gifAnimOrig).bytes, gifAnimOrig));
 
+// Post-trailer (0x3B) trailing data in GIF
+const gifTrailingMarker = ascii('INERT_POST_TRAILER_GIF_MARKER');
+const gifPostTrailer = Core.concat([gifAnimOrig, gifTrailingMarker]);
+const grPostTrailer = await Core.inspect(gifPostTrailer);
+check('post-trailer trailing bytes GIF inspect reports trailing finding',
+  grPostTrailer.findings.some((f) => f.code === 'trailing' && f.detail === 'Trailing data after trailer (' + gifTrailingMarker.length + ' bytes)'),
+  JSON.stringify(grPostTrailer.findings));
+const gcPostTrailer = Core.clean(gifPostTrailer);
+check('post-trailer trailing bytes GIF clean drops trailing bytes and restores original bytes exactly',
+  gcPostTrailer.bytes !== null && eq(gcPostTrailer.bytes, gifAnimOrig),
+  (gcPostTrailer.bytes ? gcPostTrailer.bytes.length : 'null') + ' vs ' + gifAnimOrig.length);
+check('post-trailer trailing bytes GIF clean logs trailing removal entry',
+  gcPostTrailer.removed.length === 1 &&
+  gcPostTrailer.removed[0] === 'Trailing data after trailer (' + gifTrailingMarker.length + ' bytes)',
+  JSON.stringify(gcPostTrailer.removed));
+check('post-trailer trailing bytes GIF clean leaves no marker bytes and zero re-inspect findings',
+  gcPostTrailer.bytes !== null &&
+  !Buffer.from(gcPostTrailer.bytes).toString('latin1').includes('INERT_POST_TRAILER_GIF_MARKER') &&
+  (await Core.inspect(gcPostTrailer.bytes)).findings.length === 0);
+
 // Malformed / truncated GIFs degrade explicitly without throwing
 const gifMissingTrailer = gifAnimOrig.subarray(0, gifAnimOrig.length - 1);
+check('truncated GIF without 0x3B trailer does not falsely emit trailing finding',
+  !codes(await Core.inspect(gifMissingTrailer)).includes('trailing'));
 const gifTruncatedSub = gifAnimOrig.subarray(0, gifAnimOrig.length - 4);
 const gifBadIntroducer = Core.concat([gifHeaderLsdGct, new Uint8Array([0x42, 0x00]), gifTrailer]);
 const gifBadVersion = Core.concat([ascii('GIF99a'), gifHeaderLsdGct.subarray(6), gifTrailer]);

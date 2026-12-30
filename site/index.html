@@ -630,7 +630,12 @@ const PixelWashCore = (() => {
       if (end > b.length) break;
       chunks.push({ type, start: off, end, dataStart: off + 8, dataEnd: off + 8 + len });
       off = end;
-      if (type === 'IEND') break;
+      if (type === 'IEND') {
+        if (off < b.length) {
+          chunks.push({ type: 'trailing', start: off, end: b.length, dataStart: off, dataEnd: b.length, trailing: true });
+        }
+        break;
+      }
     }
     return chunks;
   }
@@ -698,6 +703,10 @@ const PixelWashCore = (() => {
   async function inspectPng(b) {
     const findings = [];
     for (const ch of pngChunks(b)) {
+      if (ch.trailing) {
+        findings.push({ code: 'trailing', detail: 'Trailing data after IEND (' + (ch.end - ch.start) + ' bytes)' });
+        continue;
+      }
       const data = b.subarray(ch.dataStart, ch.dataEnd);
       if (ch.type === 'tEXt') {
         const nul = data.indexOf(0);
@@ -760,7 +769,8 @@ const PixelWashCore = (() => {
     const removed = [];
     const parts = [b.subarray(0, 8)]; // signature
     for (const ch of pngChunks(b)) {
-      if (PNG_DROP.has(ch.type)) removed.push(ch.type + ' chunk');
+      if (ch.trailing) removed.push('Trailing data after IEND (' + (ch.end - ch.start) + ' bytes)');
+      else if (PNG_DROP.has(ch.type)) removed.push(ch.type + ' chunk');
       else parts.push(b.subarray(ch.start, ch.end));
     }
     return { bytes: concat(parts), removed };
@@ -852,6 +862,9 @@ const PixelWashCore = (() => {
       const intro = b[off];
       if (intro === 0x3b) { // Trailer
         blocks.push({ type: 'trailer', start: off, end: off + 1 });
+        if (off + 1 < b.length) {
+          blocks.push({ type: 'trailing', start: off + 1, end: b.length, trailing: true });
+        }
         return { valid: true, version, headerEnd, blocks };
       }
       if (intro === 0x2c) { // Image Descriptor
@@ -913,6 +926,10 @@ const PixelWashCore = (() => {
     const findings = [];
     const parsed = gifBlocks(b);
     for (const blk of parsed.blocks) {
+      if (blk.trailing) {
+        findings.push({ code: 'trailing', detail: 'Trailing data after trailer (' + (blk.end - blk.start) + ' bytes)' });
+        continue;
+      }
       if (blk.type !== 'ext') continue;
       if (blk.label === 0xfe) { // Comment Extension
         const data = concat(blk.subBlocks);
@@ -938,6 +955,10 @@ const PixelWashCore = (() => {
     const removed = [];
     const parts = [b.subarray(0, parsed.headerEnd)];
     for (const blk of parsed.blocks) {
+      if (blk.trailing) {
+        removed.push('Trailing data after trailer (' + (blk.end - blk.start) + ' bytes)');
+        continue;
+      }
       let drop = null;
       if (blk.type === 'ext') {
         if (blk.label === 0xfe) drop = 'Comment extension';
