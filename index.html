@@ -1066,12 +1066,24 @@ const PixelWashCore = (() => {
         const u32 = (o) => le ? u32le(b, o) : u32be(b, o);
         const ifdOff = u32(4);
         if (ifdOff + 2 <= b.length) {
+          const MAX_TIFF_XMP_PACKETS = 4;
+          const MAX_TIFF_XMP_BYTES = MAX_XMP_PREVIEW_BYTES * 2;
+          const seenXmp = new Set();
+          let xmpPackets = 0;
+          let xmpBytesScanned = 0;
           const count = u16(ifdOff);
           for (let i = 0; i < count; i++) {
             const e = ifdOff + 2 + i * 12;
             if (e + 12 > b.length) break;
             const tag = u16(e), n = u32(e + 4), valOff = u32(e + 8);
             if (tag === 0x02bc && n > 0 && valOff + n <= b.length) { // XMP XMLPacket
+              const key = valOff + ':' + n;
+              if (seenXmp.has(key)) continue;
+              seenXmp.add(key);
+              const scanBytes = Math.min(n, MAX_XMP_PREVIEW_BYTES);
+              if (xmpPackets >= MAX_TIFF_XMP_PACKETS || xmpBytesScanned + scanBytes > MAX_TIFF_XMP_BYTES) break;
+              xmpPackets++;
+              xmpBytesScanned += scanBytes;
               findings.push(...xmpFindings(b.subarray(valOff, valOff + n)));
             }
           }
